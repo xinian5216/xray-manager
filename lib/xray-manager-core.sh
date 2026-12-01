@@ -5859,12 +5859,14 @@ split_uri_host_port() {
   local hostport="${1%/}" host="" port=""
   PARSED_URI_HOST=""
   PARSED_URI_PORT=""
-  if [[ "$hostport" =~ ^\[([^\]]+)\]:([0-9]+)$ ]]; then
+  if [[ "$hostport" == \[* ]]; then
+    [[ "$hostport" =~ ^\[([^]]+)\]:([0-9]+)$ ]] || return 1
     host="${BASH_REMATCH[1]}"
     port="${BASH_REMATCH[2]}"
-  elif [[ "$hostport" =~ ^([^:\[\]]+):([0-9]+)$ ]]; then
-    host="${BASH_REMATCH[1]}"
-    port="${BASH_REMATCH[2]}"
+  elif [[ "$hostport" == *:* ]]; then
+    host="${hostport%%:*}"
+    port="${hostport#*:}"
+    [[ "$host" != *[* && "$host" != *]* ]] || return 1
   else
     return 1
   fi
