@@ -10,7 +10,7 @@ First contact: read [AGENTS.md](../../AGENTS.md), then this file or `--ai`. Neve
 | AGENTS.md | 3760 | 53 | always |
 | docs/ai/INDEX.md | generated | generated | always |
 | docs/ai/core-symbols.tsv | generated | generated | grep function names |
-| lib/xray-manager-core.sh | 321973 | 9448 | **never whole** — slices only |
+| lib/xray-manager-core.sh | 322015 | 9448 | **never whole** — slices only |
 | xray-manager.sh | 31625 | 987 | launcher/self-update only |
 | README.md | 30241 | 561 | user-doc edits only |
 | CHANGELOG.md | 27813 | 318 | release notes only |

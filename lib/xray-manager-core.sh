@@ -6891,20 +6891,20 @@ delete_outbound() {
   case "$tag" in
     direct|block)
       err "direct / block 是基础出站，不能删除。"
-      return
+      return 1
       ;;
   esac
   file="$(find_outbound_file "$tag" || true)"
-  [[ -n "$file" ]] || { err "未找到出站：$tag"; return; }
+  [[ -n "$file" ]] || { err "未找到出站：$tag"; return 1; }
   [[ "$(basename "$file")" == 20_outbound_*_tail.json ]] || {
     err "该出站不是由新版出站管理器创建，拒绝自动删除：$file"
-    return
+    return 1
   }
   if outbound_is_referenced "$tag"; then
     err "仍有路由或链式出站引用 $tag，请先删除相关规则。"
-    return
+    return 1
   fi
-  confirm "确认删除出站 $tag？" || return
+  confirm "确认删除出站 $tag？" || return 1
   safe_remove_config_file "$file" "已删除出站：$tag"
 }
 
@@ -6961,10 +6961,10 @@ outbound_menu() {
     case "$c" in
       1) add_outbound_menu ;;
       2) list_outbounds; pause ;;
-      3) show_outbound_details; pause ;;
-      4) configure_outbound_dialer_proxy; pause ;;
-      5) delete_outbound; pause ;;
-      6) test_config; pause ;;
+      3) show_outbound_details || true; pause ;;
+      4) configure_outbound_dialer_proxy || true; pause ;;
+      5) delete_outbound || true; pause ;;
+      6) test_config || true; pause ;;
       0) return ;;
     esac
   done
