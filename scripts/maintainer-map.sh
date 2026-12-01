@@ -31,7 +31,10 @@ MAP_ROWS=(
   "xray-geodata|Xray-core core geodata geoip geosite 更新 release digest sha256 摘要 完整性 integrity dgst 信任 版本选择 指定版本 prerelease pre-release 预发布 最新发布版 最新稳定版 降级 回滚 backup rollback|lib/xray-manager-core.sh,scripts/verify-xray-asset.sh,XRAY_VERSION|tests/xray-version-select.sh,tests/xray-asset-integrity.sh,tests/smoke-configs.sh|README.md,CHANGELOG.md,SECURITY.md|update_xray,update_geodata,xray_version,xray_github,xray_release,xray_current_version,xray_history,xray_install_selected,xray_install_official,xray_openrc,xray_verify,xray_parse,xray_backup_core,xray_restore_core,xray_service_active,xray_rollback,xray_confirm_downgrade,xray_ask_manual,xray_report_target,xray_print_update"
   "firewall-bbr|UFW 防火墙 SSH BBR sysctl 端口放行 规则清理|lib/xray-manager-core.sh|tests/inbound-management.sh,tests/smoke-configs.sh|docs/USAGE.md,README.md|ufw,bbr,ssh"
   "release|发版 version checksum SHA256 changelog release 打包 清单 自动发布|VERSION,XRAY_VERSION,SHA256SUMS,scripts/refresh-checksums.sh,scripts/verify-xray-asset.sh,scripts/extract-release-notes.sh,.github/workflows/shellcheck.yml,.github/workflows/release.yml|scripts/maintainer-map.sh,.github/workflows/shellcheck.yml,.github/workflows/release.yml,tests/xray-asset-integrity.sh,tests/maintainer-map.sh|CONTRIBUTING.md,CHANGELOG.md,README.md,SECURITY.md|"
-  "ci-tests|CI Actions ShellCheck test smoke 测试失败 workflow|.github/workflows/shellcheck.yml,tests/smoke-configs.sh|tests/inbound-management.sh,tests/maintainer-map.sh,tests/bootstrap-install.sh,tests/offline-install.sh,tests/config-migration.sh,tests/backup-restore.sh,tests/version-lock.sh,tests/manager-menu-update.sh,tests/atomic-release.sh,tests/xray-version-select.sh,tests/xray-asset-integrity.sh,tests/ops-hardening.sh,tests/chain-outbounds.sh,tests/uninstall.sh|CONTRIBUTING.md,docs/MAINTAINER_GUIDE.md|"
+  "stats-quota|流量 traffic stats api 配额 quota 到期 expire expiry 禁用 disable 启用 enable 重置 reset 定时 timer cron enforce sync|lib/xray-manager-core.sh|tests/stats-quota.sh,tests/smoke-configs.sh|docs/USAGE.md,README.md|stats,quota,limit,expiry,expire,traffic,enforce,disable_inbound_user,enable_inbound_user"
+  "subscription|订阅 subscription base64 sing-box mihomo clash export 导出 yaml|lib/xray-manager-core.sh|tests/sub-and-cli.sh|docs/USAGE.md,README.md|subscription,export_subscription,yaml_quote"
+  "cli|cli 命令行 non-interactive json status inbound user stats link sub backup dispatch|lib/xray-manager-core.sh,xray-manager.sh|tests/sub-and-cli.sh|docs/USAGE.md,README.md|cli_"
+  "ci-tests|CI Actions ShellCheck test smoke 测试失败 workflow|.github/workflows/shellcheck.yml,tests/smoke-configs.sh|tests/inbound-management.sh,tests/maintainer-map.sh,tests/bootstrap-install.sh,tests/offline-install.sh,tests/config-migration.sh,tests/backup-restore.sh,tests/version-lock.sh,tests/manager-menu-update.sh,tests/atomic-release.sh,tests/xray-version-select.sh,tests/xray-asset-integrity.sh,tests/ops-hardening.sh,tests/chain-outbounds.sh,tests/uninstall.sh,tests/stats-quota.sh,tests/sub-and-cli.sh|CONTRIBUTING.md,docs/MAINTAINER_GUIDE.md|"
 )
 
 # area|file|start_function|end_function  (line ranges are computed; names are the stable contract)
@@ -47,6 +50,9 @@ CLUSTER_ANCHORS=(
   "port-forward|lib/xray-manager-core.sh|list_port_forwards|port_forward_menu"
   "xray-geodata|lib/xray-manager-core.sh|xray_version_normalize|update_geodata"
   "firewall-bbr|lib/xray-manager-core.sh|detect_ssh_port|bbr_status"
+  "stats-quota|lib/xray-manager-core.sh|stats_api_file|traffic_quota_menu"
+  "subscription|lib/xray-manager-core.sh|subscription_resolve_host|subscription_export_menu"
+  "cli|lib/xray-manager-core.sh|cli_usage|cli_dispatch"
 )
 
 # chinese_or_alias|function_name_substrings
@@ -81,6 +87,11 @@ TOKEN_ALIASES=(
   "卸载:uninstall"
   "中转:outbound,dialer"
   "链式:outbound,dialer"
+  "流量:stats,traffic,quota"
+  "配额:quota,limit,enforce"
+  "到期:expiry,expire,limit"
+  "订阅:subscription,singbox,mihomo"
+  "命令行:cli_"
 )
 
 INDEXED_BASH_FILES=(
@@ -528,7 +539,7 @@ generate_symbols_tsv() {
   local file start end name area areas cluster c_file c_range c_start c_end
   local cluster_cache=""
   ensure_funcs_cache
-  for area in launcher install-migrate network-ipv6 inbound-transport outbound routing port-forward config-safety xray-geodata firewall-bbr; do
+  for area in launcher install-migrate network-ipv6 inbound-transport outbound routing port-forward config-safety xray-geodata firewall-bbr stats-quota subscription cli; do
     while IFS= read -r cluster; do
       [[ -n "$cluster" ]] || continue
       cluster_cache+="${area}|${cluster}"$'\n'

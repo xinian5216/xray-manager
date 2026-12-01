@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.11.0 / Core v1.11.0 - 2026-12-01
+
+### Added
+- 新增本机流量统计、用户配额与到期时间控制：`enable_stats_api` 在 `conf.d/05_stats_api.json` 仅绑定 `127.0.0.1:<port>` 开启 `StatsService`（拒绝与其他含 `api`/`stats`/`policy` 的文件冲突）；支持解析与持久化 `${STATE_DIR}/user-limits.json`（`mode 600`），通过高水位线增量累计跨 Xray 重启保留已用流量，并在超额或到期时按入站批量将违规用户安全停用（回写配置文件，支持 `--dry-run` 预演、手动禁用/恢复启用与流量重置）；新增主菜单 `18) 流量统计 / 用户配额与到期` 与用户管理 `5)/6)` 菜单项，并支持安装 systemd timer / Alpine periodic / cron 定时巡检。
+- 新增多格式订阅导出：`subscription_export_menu` 与 `xraym sub export` 支持将受管入站节点一键导出为通用 `base64`、完整 `sing-box` JSON 或 YAML 安全转义的 `mihomo`（Clash Meta）配置；遵守安全基线，仅输出到标准输出或 `chmod 600` 本地文件，不启动任何公网无认证订阅端口；自动附带对 `xhttp`/`mkcp` 等客户端不兼容传输的优雅告警与跳过。
+- 新增非交互式 CLI 与 `--json` 输出：`xraym status`、`xraym inbound <list|show>`、`xraym user <list|add|remove|disable|enable|limit>`、`xraym stats [enable|disable|sync|enforce|schedule]`、`xraym link`、`xraym sub export` 与 `xraym backup [create|list|prune]`，变更类命令默认接入全局操作锁，所有日志/告警隔离至 `stderr` 以保证 `--json` 标准输出纯净。
+- 新增独立回归测试 `tests/stats-quota.sh` 与 `tests/sub-and-cli.sh`，并在 `tests/smoke-configs.sh` 中用真实 Xray-core（`v26.3.27`）验证 `05_stats_api.json` 启动与 `xray api statsquery` 查询及多协议空用户列表校验。
+
+### Changed
+- `xray-manager.sh` 版本升级至 `1.11.0`，`--help` 补充非交互 CLI 用法说明，`--uninstall` 的 `standard`/`purge` 模式同步停止并移除受管配额定时任务（`xray-manager-quota.timer`/`.service` 及 cron 脚本）。
+
 ## v1.10.0 / Core v1.10.0 - 2026-12-01
 
 ### Added

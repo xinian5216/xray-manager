@@ -36,12 +36,12 @@ Keep Core as a single distributable file unless the same change also updates all
 - Test complete Xray configuration before replacing live files; back up before replacement and roll back if restart fails.
 - Preserve `20_outbound_<tag>_tail.json`, the managed `30_routing.json`, routing-conflict refusal, and final-default-rule ordering.
 - Preserve double confirmation, backup, and pre-switch validation for existing configuration migration.
-- Never default to changing the host default route or publicly exposing unauthenticated SOCKS/HTTP listeners.
+- Never default to changing the host default route or publicly exposing unauthenticated SOCKS/HTTP/Stats/Subscription listeners (`05_stats_api.json` binds strictly to `127.0.0.1`; subscription export outputs to stdout or mode `600` local files only).
 - Do not treat DNS64 as NAT64 and do not automatically enable WARP on IPv6-only hosts.
 - Never persist or print the GitHub PAT, Cloudflare DNS-01 Token (`CF_Token`), or other API credentials; keep them out of the repository, configs, logs, URLs, backups, and any third-party mirror.
 - Public installs and self-updates must work anonymously; never make a token a prerequisite, and only send a GitHub PAT to `api.github.com`.
 - `XRAY_VERSION` is only the CI Xray Core test baseline; it must not restrict the version a GitHub user selects.
-- WireGuard client private keys stay in root-only `${STATE_DIR}/wireguard/<tag>/` and mode `600` backups; never print the server private key or invent a client private key for a public-key-only peer.
+- WireGuard client private keys stay in root-only `${STATE_DIR}/wireguard/<tag>/` and mode `600` backups; `${STATE_DIR}/user-limits.json` stays root-only mode `600`; never print the server private key or invent a client private key for a public-key-only peer.
 - Auto-pruning backups must never delete `pre-migration-*` or `xray-core-*` snapshots; chain outbounds (`dialerProxy`) must reject self-loops, multi-hop cycles, and `block`.
 - `--uninstall` must keep critical OS path guards and never delete SSH rules, user-managed UFW rules, unmanaged BBR sysctl files, `/root/.acme.sh`, or OS packages.
 
