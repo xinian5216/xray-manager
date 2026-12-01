@@ -4,7 +4,7 @@
 
 ## 最快入口
 
-不要先通读 7600 多行 Core。AI 第一次接触必须走 `--ai` 或 `docs/ai/INDEX.md`，只打开返回的行号切片。
+不要通读大体积的 Core 单文件（最新行数/字节数见 `docs/ai/INDEX.md`）。AI 第一次接触必须走 `--ai` 或 `docs/ai/INDEX.md`，只打开返回的行号切片。
 
 ```bash
 bash scripts/maintainer-map.sh --ai "路由规则顺序"
@@ -69,7 +69,7 @@ grep -i shadowsocks docs/ai/core-symbols.tsv
 └── offline-install.sh         完全离线导入
 
 运行入口
-└── xray-manager.sh            Launcher、版本、自更新与 --rollback
+└── xray-manager.sh            Launcher、版本、自更新、--rollback 与 --uninstall
     └── releases/<version>/    原子发布单元（Launcher + Core）
         └── lib/xray-manager-core.sh
             ├── 平台、网络、下载与迁移
@@ -77,8 +77,9 @@ grep -i shadowsocks docs/ai/core-symbols.tsv
             ├── 入站、出站、路由与端口转发
             └── UFW、BBR、备份、证书与菜单
 
-分发入口
-└── .github/workflows/         语法、ShellCheck、SHA256、测试与 smoke test
+分发与发布入口
+├── scripts/extract-release-notes.sh  从 CHANGELOG.md 提取指定版本发布说明
+└── .github/workflows/                Validate（语法、ShellCheck、SHA256、测试、smoke）与 Release 自动发布
 ```
 
 Core 目前保持单文件，是因为 Launcher、自更新和离线安装只需把一对脚本作为同一发布单元安装。不要只为“看起来整洁”把它拆成运行时依赖；如果确实拆分，必须在同一个变更里同步安装器、自更新、离线包、`SHA256SUMS` 和相关测试。

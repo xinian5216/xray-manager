@@ -28,6 +28,7 @@ jobs:
           bash -n scripts/refresh-checksums.sh
           bash -n scripts/verify-xray-asset.sh
           bash -n scripts/maintainer-map.sh
+          bash -n scripts/extract-release-notes.sh
           bash -n tests/maintainer-map.sh
           bash -n tests/bootstrap-install.sh
           bash -n tests/inbound-management.sh
@@ -52,6 +53,23 @@ jobs:
           test "$(tr -d '[:space:]' < VERSION)" = "$(sed -n 's/^CORE_VERSION="\(.*\)"/\1/p' xray-manager.sh | head -n1)"
           test "$(tr -d '[:space:]' < VERSION)" = "$(sed -n 's/^SCRIPT_VERSION="\(.*\)"/\1/p' lib/xray-manager-core.sh | head -n1)"
           grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' XRAY_VERSION
+      - name: Verify release metadata
+        run: |
+          ver="$(tr -d '[:space:]' < VERSION)"
+          bash scripts/extract-release-notes.sh "$ver" CHANGELOG.md >/dev/null
+          if [[ "${{ github.event_name }}" == "pull_request" ]] &&
+             git rev-parse -q --verify origin/main >/dev/null 2>&1; then
+            base_ver="$(git show origin/main:VERSION 2>/dev/null | tr -d '[:space:]' || true)"
+            if [[ -n "$base_ver" && "$ver" != "$base_ver" ]]; then
+              if git rev-parse -q --verify "refs/tags/v${ver}" >/dev/null 2>&1; then
+                echo "::error::Tag v${ver} already exists; bump VERSION to a fresh release version."
+                exit 1
+              fi
+            elif [[ -n "$base_ver" ]] &&
+                 ! git diff --quiet origin/main -- xray-manager.sh lib/xray-manager-core.sh; then
+              echo "::notice::Core/Launcher changed while VERSION stayed at ${ver}; bump VERSION + CHANGELOG.md if this PR is a user-facing release."
+            fi
+          fi
       - name: Verify SHA256SUMS
         run: sha256sum -c SHA256SUMS
       - name: Verify maintainer navigation
@@ -59,7 +77,7 @@ jobs:
       - name: Install ShellCheck
         run: sudo apt-get update && sudo apt-get install -y shellcheck
       - name: ShellCheck launchers
-        run: shellcheck -S warning xray-manager.sh install.sh offline-install.sh scripts/refresh-checksums.sh scripts/verify-xray-asset.sh
+        run: shellcheck -S warning xray-manager.sh install.sh offline-install.sh scripts/refresh-checksums.sh scripts/verify-xray-asset.sh scripts/extract-release-notes.sh
       - name: ShellCheck core
         run: |
           shellcheck -S warning scripts/maintainer-map.sh tests/maintainer-map.sh
