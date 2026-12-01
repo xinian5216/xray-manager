@@ -134,8 +134,17 @@ expected="$(printf '%s' "2022-blake3-aes-256-gcm:${MASTER_PSK}:${USER_PSK}" | ba
 [[ "$SHARE_LINK" == "ss://${expected}@example.com:8388#multi" ]]
 grep -Fq 'multi/1' <<<"$(inbound_inventory_rows)"
 
-diagnosis="$(diagnose_inbound ss-aes)"
+diagnosis="$(diagnose_inbound ss-aes 2>&1)"
 grep -Fq '0 项错误' <<<"$diagnosis"
+grep -Fq '未检测到私有地址拦截规则' <<<"$diagnosis"
+add_block_preset "private" >/dev/null 2>&1
+has_private_ip_block_rule ss-aes
+diagnosis_after="$(diagnose_inbound ss-aes 2>&1)"
+grep -Fq '路由已拦截私有/本机地址' <<<"$diagnosis_after"
+if grep -Fq '未检测到私有地址拦截规则' <<<"$diagnosis_after"; then
+  echo "diagnose_inbound still warned about private IP block after enabling preset" >&2
+  exit 1
+fi
 validate_shadowsocks_2022_secret 2022-blake3-aes-256-gcm "$MASTER_PSK"
 if validate_shadowsocks_2022_secret 2022-blake3-aes-256-gcm invalid; then
   echo "invalid SS2022 server PSK unexpectedly passed validation" >&2

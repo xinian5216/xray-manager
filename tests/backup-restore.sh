@@ -154,4 +154,31 @@ grep -Fq '"marker":"legacy"' "$CONF_DIR/10_state.json"
 [[ ! -d "$STATE_DIR/wireguard" ]]
 [[ -r "$CERT_DIR/site/key.pem" ]]
 
+set_test_paths retention
+mkdir -p "$BACKUP_DIR/pre-migration-20260101-000000" "$BACKUP_DIR/xray-core-20260101-000000"
+printf 'keep\n' >"$BACKUP_DIR/pre-migration-20260101-000000/marker"
+printf 'keep\n' >"$BACKUP_DIR/xray-core-20260101-000000/marker"
+printf '3\n' >"$(backup_retention_file)"
+for idx in 1 2 3 4 5; do
+  write_state "ret-$idx"
+  latest_backup="$(backup_now)"
+done
+remaining_count="$(list_config_backups_newest_first | wc -l | tr -d ' ')"
+[[ "$remaining_count" == "3" ]]
+[[ -f "$latest_backup" ]]
+[[ -f "$BACKUP_DIR/pre-migration-20260101-000000/marker" ]]
+[[ -f "$BACKUP_DIR/xray-core-20260101-000000/marker" ]]
+
+printf '0\n' >"$(backup_retention_file)"
+for idx in 6 7; do
+  write_state "ret-$idx"
+  backup_now >/dev/null
+done
+[[ "$(list_config_backups_newest_first | wc -l | tr -d ' ')" == "5" ]]
+
+cleanup_old_backups <<< $'2\n' >/dev/null 2>&1
+[[ "$(list_config_backups_newest_first | wc -l | tr -d ' ')" == "2" ]]
+[[ -f "$BACKUP_DIR/pre-migration-20260101-000000/marker" ]]
+[[ -f "$BACKUP_DIR/xray-core-20260101-000000/marker" ]]
+
 echo "Backup restore transaction regression tests passed."
