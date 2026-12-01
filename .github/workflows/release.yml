@@ -1,0 +1,108 @@
+name: Release
+
+on:
+  workflow_run:
+    workflows: ["Validate"]
+    types: [completed]
+    branches: ["main"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Preview target commit, tag and release notes without publishing"
+        type: boolean
+        default: false
+      draft:
+        description: "Create as draft release instead of publishing immediately"
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == 'main'
+      )
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - name: Check version, checksums, and release state
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ver="$(tr -d '[:space:]' < VERSION)"
+          proj="$(sed -n 's/^PROJECT_VERSION="\(.*\)"/\1/p' xray-manager.sh | head -n1)"
+          core="$(sed -n 's/^CORE_VERSION="\(.*\)"/\1/p' xray-manager.sh | head -n1)"
+          script="$(sed -n 's/^SCRIPT_VERSION="\(.*\)"/\1/p' lib/xray-manager-core.sh | head -n1)"
+          if [[ ! "$ver" =~ ^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]]; then
+            echo "::error::Invalid VERSION format: $ver"
+            exit 1
+          fi
+          if [[ "$ver" != "$proj" || "$ver" != "$core" || "$ver" != "$script" ]]; then
+            echo "::error::Version mismatch: VERSION=$ver PROJECT=$proj CORE=$core SCRIPT=$script"
+            exit 1
+          fi
+          sha256sum -c SHA256SUMS
+
+          tag="v${ver}"
+          target_sha="${{ github.event.workflow_run.head_sha || github.sha }}"
+          skip="false"
+          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null 2>&1; then
+            echo "::notice::Tag ${tag} already exists; skipping automated release."
+            skip="true"
+          elif gh release view "${tag}" >/dev/null 2>&1; then
+            echo "::notice::GitHub Release ${tag} already exists; skipping automated release."
+            skip="true"
+          fi
+
+          {
+            echo "version=${ver}"
+            echo "tag=${tag}"
+            echo "target_sha=${target_sha}"
+            echo "skip=${skip}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Extract release notes
+        if: steps.meta.outputs.skip != 'true'
+        run: |
+          bash scripts/extract-release-notes.sh "${{ steps.meta.outputs.version }}" CHANGELOG.md > /tmp/release-notes.md
+
+      - name: Dry-run summary
+        if: steps.meta.outputs.skip != 'true' && inputs.dry_run
+        run: |
+          echo "Tag: ${{ steps.meta.outputs.tag }}"
+          echo "Target SHA: ${{ steps.meta.outputs.target_sha }}"
+          cat /tmp/release-notes.md
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.skip != 'true' && !inputs.dry_run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          args=(
+            "${{ steps.meta.outputs.tag }}"
+            --target "${{ steps.meta.outputs.target_sha }}"
+            --title "xray-manager ${{ steps.meta.outputs.tag }}"
+            --notes-file /tmp/release-notes.md
+          )
+          if [[ "${{ inputs.draft }}" == "true" ]]; then
+            args+=(--draft)
+          else
+            args+=(--latest)
+          fi
+          gh release create "${args[@]}"

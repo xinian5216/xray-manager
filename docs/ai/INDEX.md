@@ -7,7 +7,7 @@ First contact: read [AGENTS.md](../../AGENTS.md), then this file or `--ai`. Neve
 
 | file | bytes | lines | first contact |
 | --- | ---: | ---: | --- |
-| AGENTS.md | 3760 | 53 | always |
+| AGENTS.md | 4921 | 57 | always |
 | docs/ai/INDEX.md | generated | generated | always |
 | docs/ai/core-symbols.tsv | generated | generated | grep function names |
 | lib/xray-manager-core.sh | 322015 | 9448 | **never whole** — slices only |
@@ -32,7 +32,7 @@ Cap: about 500 lines of Core per turn. Prefer `bash scripts/maintainer-map.sh --
 | `config-safety` | lib/xray-manager-core.sh:1553-1809,lib/xray-manager-core.sh:8521-8854 | 591 | tests/smoke-configs.sh,tests/config-migration.sh,tests/backup-restore.sh,tests/ops-hardening.sh | 配置 / 写入 / 回滚 / backup / restore / test / config / conf.d |
 | `xray-geodata` | lib/xray-manager-core.sh:7482-8359 | 878 | tests/xray-version-select.sh,tests/xray-asset-integrity.sh,tests/smoke-configs.sh | Xray-core / core / geodata / geoip / geosite / 更新 / release / digest |
 | `firewall-bbr` | lib/xray-manager-core.sh:8360-8520 | 161 | tests/inbound-management.sh,tests/smoke-configs.sh | UFW / 防火墙 / SSH / BBR / sysctl / 端口放行 / 规则清理 |
-| `release` | — | 0 | scripts/maintainer-map.sh,.github/workflows/shellcheck.yml,tests/xray-asset-integrity.sh | 发版 / version / checksum / SHA256 / changelog / release / 打包 / 清单 |
+| `release` | — | 0 | scripts/maintainer-map.sh,.github/workflows/shellcheck.yml,.github/workflows/release.yml,tests/xray-asset-integrity.sh,tests/maintainer-map.sh | 发版 / version / checksum / SHA256 / changelog / release / 打包 / 清单 |
 | `ci-tests` | — | 0 | tests/inbound-management.sh,tests/maintainer-map.sh,tests/bootstrap-install.sh,tests/offline-install.sh,tests/config-migration.sh,tests/backup-restore.sh,tests/version-lock.sh,tests/manager-menu-update.sh,tests/atomic-release.sh,tests/xray-version-select.sh,tests/xray-asset-integrity.sh,tests/ops-hardening.sh,tests/chain-outbounds.sh,tests/uninstall.sh | CI / Actions / ShellCheck / test / smoke / 测试失败 / workflow |
 
 ## How to slice

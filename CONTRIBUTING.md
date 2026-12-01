@@ -61,20 +61,23 @@ shellcheck xray-manager.sh install.sh offline-install.sh \
 
 ## 发布新版本
 
-修改脚本后：
+功能性发版需要确保脚本均使用 LF 换行（`git config core.autocrlf false`），并在修改脚本后依次执行：
 
 ```bash
-./scripts/refresh-checksums.sh
+bash scripts/maintainer-map.sh --write-index
+bash scripts/refresh-checksums.sh
+bash scripts/maintainer-map.sh --check
+bash tests/maintainer-map.sh
 ```
 
-并同步更新：
+同步更新以下内容（PR 阶段 `Validate` 会自动检查版本一致性与对应 `CHANGELOG.md` 章节）：
 
-- `SCRIPT_VERSION`
-- `VERSION`
-- `CHANGELOG.md`
-- `README.md`
+- `VERSION`、`PROJECT_VERSION`、`CORE_VERSION`、`SCRIPT_VERSION`
+- `CHANGELOG.md` 中新增 `## v<VERSION>` 小节（需能通过 `bash scripts/extract-release-notes.sh "<VERSION>" CHANGELOG.md` 提取）
+- `README.md` / `docs/USAGE.md` 等对应用户文档
+- `docs/ai/INDEX.md`、`docs/ai/core-symbols.tsv` 与 `SHA256SUMS`
 
-GitHub Actions 会检查版本一致性和 `SHA256SUMS`。
+合入 `main` 且 `Validate` 工作流全部通过后，`.github/workflows/release.yml` 会自动读取 `VERSION` 与 `CHANGELOG.md` 创建对应 `v<VERSION>` Tag 与 GitHub Release（也可通过 `workflow_dispatch` 手动触发或做 `dry_run` 预演）。
 
 `Validate` 工作流在工作流内下载根目录 `XRAY_VERSION` 指定的 Xray 版本，并运行真实配置 smoke test。更新该基线时只修改根目录 `XRAY_VERSION`。
 
