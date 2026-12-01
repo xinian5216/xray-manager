@@ -415,59 +415,59 @@ lib/xray-manager-core.sh	9265	9271	stats_api_listen_addr	stats-quota
 lib/xray-manager-core.sh	9272	9317	enable_stats_api	stats-quota
 lib/xray-manager-core.sh	9318	9327	disable_stats_api	stats-quota
 lib/xray-manager-core.sh	9328	9350	stats_query_raw_json	stats-quota
-lib/xray-manager-core.sh	9351	9374	stats_parse_summary_json	stats-quota
-lib/xray-manager-core.sh	9375	9405	parse_size_to_bytes	stats-quota
-lib/xray-manager-core.sh	9406	9417	format_bytes	stats-quota
-lib/xray-manager-core.sh	9418	9424	utc_epoch_to_iso	stats-quota
-lib/xray-manager-core.sh	9425	9474	parse_expiry_to_iso	stats-quota
-lib/xray-manager-core.sh	9475	9488	user_limits_read_json	stats-quota
-lib/xray-manager-core.sh	9489	9504	user_limits_write_json	stats-quota
-lib/xray-manager-core.sh	9505	9508	user_limit_key	stats-quota
-lib/xray-manager-core.sh	9509	9516	find_active_inbound_user_json	stats-quota
-lib/xray-manager-core.sh	9517	9528	user_record_exists	stats-quota
-lib/xray-manager-core.sh	9529	9597	set_user_limit	stats-quota
-lib/xray-manager-core.sh	9598	9654	reset_user_traffic	stats-quota
-lib/xray-manager-core.sh	9655	9733	sync_traffic_stats	stats-quota
-lib/xray-manager-core.sh	9734	9814	disable_inbound_users_batch	stats-quota
-lib/xray-manager-core.sh	9815	9826	disable_inbound_user_by_label	stats-quota
-lib/xray-manager-core.sh	9827	9891	enable_inbound_user_by_label	stats-quota
-lib/xray-manager-core.sh	9892	9961	enforce_user_limits	stats-quota
-lib/xray-manager-core.sh	9962	9989	quota_schedule_status	stats-quota
-lib/xray-manager-core.sh	9990	10055	install_quota_schedule	stats-quota
-lib/xray-manager-core.sh	10056	10074	remove_quota_schedule	stats-quota
-lib/xray-manager-core.sh	10075	10136	show_traffic_stats_table	stats-quota
-lib/xray-manager-core.sh	10137	10150	choose_user_label_for_tag	stats-quota
-lib/xray-manager-core.sh	10151	10159	interactive_set_user_limit	stats-quota
-lib/xray-manager-core.sh	10160	10178	interactive_toggle_user_disabled	stats-quota
-lib/xray-manager-core.sh	10179	10223	traffic_quota_menu	stats-quota
-lib/xray-manager-core.sh	10224	10246	subscription_resolve_host	subscription
-lib/xray-manager-core.sh	10247	10424	subscription_collect_entries_json	subscription
-lib/xray-manager-core.sh	10425	10430	render_subscription_base64	subscription
-lib/xray-manager-core.sh	10431	10601	render_subscription_singbox	subscription
-lib/xray-manager-core.sh	10602	10605	yaml_quote	subscription
-lib/xray-manager-core.sh	10606	10772	render_subscription_mihomo	subscription
-lib/xray-manager-core.sh	10773	10805	export_subscription	subscription
-lib/xray-manager-core.sh	10806	10852	subscription_export_menu	subscription
-lib/xray-manager-core.sh	10853	10876	cli_usage	cli
-lib/xray-manager-core.sh	10877	10906	cli_inbound_json_array	cli
-lib/xray-manager-core.sh	10907	10967	cli_status	cli
-lib/xray-manager-core.sh	10968	11016	cli_inbound	cli
-lib/xray-manager-core.sh	11017	11096	cli_collect_users_json	cli
-lib/xray-manager-core.sh	11097	11372	cli_user	cli
-lib/xray-manager-core.sh	11373	11511	cli_stats	cli
-lib/xray-manager-core.sh	11512	11572	cli_link	cli
-lib/xray-manager-core.sh	11573	11590	cli_sub	cli
-lib/xray-manager-core.sh	11591	11658	cli_backup	cli
-lib/xray-manager-core.sh	11659	11710	cli_dispatch	cli
-lib/xray-manager-core.sh	11711	11737	system_info	
-lib/xray-manager-core.sh	11738	11762	update_manager_script	
-lib/xray-manager-core.sh	11763	11779	uninstall_manager_script	
-lib/xray-manager-core.sh	11780	11813	inbound_management_menu	
-lib/xray-manager-core.sh	11814	11842	list_port_forwards	port-forward
-lib/xray-manager-core.sh	11843	11855	delete_port_forward	port-forward
-lib/xray-manager-core.sh	11856	11874	port_forward_menu	port-forward
-lib/xray-manager-core.sh	11875	11885	bbr_menu_action	
-lib/xray-manager-core.sh	11886	11977	main_menu	
+lib/xray-manager-core.sh	9351	9375	stats_parse_summary_json	stats-quota
+lib/xray-manager-core.sh	9376	9406	parse_size_to_bytes	stats-quota
+lib/xray-manager-core.sh	9407	9418	format_bytes	stats-quota
+lib/xray-manager-core.sh	9419	9425	utc_epoch_to_iso	stats-quota
+lib/xray-manager-core.sh	9426	9475	parse_expiry_to_iso	stats-quota
+lib/xray-manager-core.sh	9476	9489	user_limits_read_json	stats-quota
+lib/xray-manager-core.sh	9490	9505	user_limits_write_json	stats-quota
+lib/xray-manager-core.sh	9506	9509	user_limit_key	stats-quota
+lib/xray-manager-core.sh	9510	9517	find_active_inbound_user_json	stats-quota
+lib/xray-manager-core.sh	9518	9529	user_record_exists	stats-quota
+lib/xray-manager-core.sh	9530	9598	set_user_limit	stats-quota
+lib/xray-manager-core.sh	9599	9655	reset_user_traffic	stats-quota
+lib/xray-manager-core.sh	9656	9734	sync_traffic_stats	stats-quota
+lib/xray-manager-core.sh	9735	9815	disable_inbound_users_batch	stats-quota
+lib/xray-manager-core.sh	9816	9827	disable_inbound_user_by_label	stats-quota
+lib/xray-manager-core.sh	9828	9892	enable_inbound_user_by_label	stats-quota
+lib/xray-manager-core.sh	9893	9962	enforce_user_limits	stats-quota
+lib/xray-manager-core.sh	9963	9990	quota_schedule_status	stats-quota
+lib/xray-manager-core.sh	9991	10056	install_quota_schedule	stats-quota
+lib/xray-manager-core.sh	10057	10075	remove_quota_schedule	stats-quota
+lib/xray-manager-core.sh	10076	10137	show_traffic_stats_table	stats-quota
+lib/xray-manager-core.sh	10138	10151	choose_user_label_for_tag	stats-quota
+lib/xray-manager-core.sh	10152	10160	interactive_set_user_limit	stats-quota
+lib/xray-manager-core.sh	10161	10179	interactive_toggle_user_disabled	stats-quota
+lib/xray-manager-core.sh	10180	10224	traffic_quota_menu	stats-quota
+lib/xray-manager-core.sh	10225	10247	subscription_resolve_host	subscription
+lib/xray-manager-core.sh	10248	10425	subscription_collect_entries_json	subscription
+lib/xray-manager-core.sh	10426	10431	render_subscription_base64	subscription
+lib/xray-manager-core.sh	10432	10602	render_subscription_singbox	subscription
+lib/xray-manager-core.sh	10603	10606	yaml_quote	subscription
+lib/xray-manager-core.sh	10607	10773	render_subscription_mihomo	subscription
+lib/xray-manager-core.sh	10774	10806	export_subscription	subscription
+lib/xray-manager-core.sh	10807	10853	subscription_export_menu	subscription
+lib/xray-manager-core.sh	10854	10877	cli_usage	cli
+lib/xray-manager-core.sh	10878	10907	cli_inbound_json_array	cli
+lib/xray-manager-core.sh	10908	10968	cli_status	cli
+lib/xray-manager-core.sh	10969	11017	cli_inbound	cli
+lib/xray-manager-core.sh	11018	11097	cli_collect_users_json	cli
+lib/xray-manager-core.sh	11098	11373	cli_user	cli
+lib/xray-manager-core.sh	11374	11512	cli_stats	cli
+lib/xray-manager-core.sh	11513	11573	cli_link	cli
+lib/xray-manager-core.sh	11574	11591	cli_sub	cli
+lib/xray-manager-core.sh	11592	11659	cli_backup	cli
+lib/xray-manager-core.sh	11660	11711	cli_dispatch	cli
+lib/xray-manager-core.sh	11712	11738	system_info	
+lib/xray-manager-core.sh	11739	11763	update_manager_script	
+lib/xray-manager-core.sh	11764	11780	uninstall_manager_script	
+lib/xray-manager-core.sh	11781	11814	inbound_management_menu	
+lib/xray-manager-core.sh	11815	11843	list_port_forwards	port-forward
+lib/xray-manager-core.sh	11844	11856	delete_port_forward	port-forward
+lib/xray-manager-core.sh	11857	11875	port_forward_menu	port-forward
+lib/xray-manager-core.sh	11876	11886	bbr_menu_action	
+lib/xray-manager-core.sh	11887	11978	main_menu	
 scripts/verify-xray-asset.sh	6	50	usage	
 scripts/verify-xray-asset.sh	51	60	sha256_file	
 scripts/verify-xray-asset.sh	61	69	normalize_sha256	

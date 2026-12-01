@@ -1,4 +1,4 @@
 f3d8706eeb74d524e99f1c072bb6fc9b3c157846dba67ca55e87bb3e69136e5c  xray-manager.sh
-a8d33e3c270bddcd392a3605143c1b4be51b71cee0a7ef6135bd60d49b3a5ace  lib/xray-manager-core.sh
+c2c0cf76f3314aa21ba6e33e564379992472fd9096ad7cccb76729959b1b5f54  lib/xray-manager-core.sh
 5756d90cdae499db823868e8bafdc2176c6917db13ec0678d9ec073db2fed308  install.sh
 1436097b46e8d807d344833c3cc330fcde1422b8c0aa6fa053e4d1beb09f795c  offline-install.sh

@@ -9349,7 +9349,8 @@ stats_query_raw_json() {
 }
 
 stats_parse_summary_json() {
-  local raw="${1:-{}}"
+  local raw="${1:-}"
+  [[ -n "$raw" ]] || raw='{}'
   jq -c '
     reduce (.stat // [])[] as $item (
       {users:{}, inbounds:{}, outbounds:{}};
