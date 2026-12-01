@@ -3,8 +3,8 @@
 set -Eeuo pipefail
 IFS=$'\n\t'
 
-PROJECT_VERSION="1.9.1"
-CORE_VERSION="1.9.1"
+PROJECT_VERSION="1.10.0"
+CORE_VERSION="1.10.0"
 REPOSITORY="xinian5216/xray-manager"
 REF="${XRAY_MANAGER_REF:-main}"
 API_BASE="https://api.github.com/repos/${REPOSITORY}/contents"
@@ -14,6 +14,17 @@ LIB_DIR="${XRAY_MANAGER_LIB_DIR:-}"
 RELEASES_DIR="${XRAY_MANAGER_RELEASES_DIR:-}"
 CURRENT_LINK="${XRAY_MANAGER_CURRENT_LINK:-}"
 PREVIOUS_LINK="${XRAY_MANAGER_PREVIOUS_LINK:-}"
+XRAY_BIN="${XRAY_MANAGER_XRAY_BIN:-/usr/local/bin/xray}"
+XRAY_ROOT="${XRAY_MANAGER_XRAY_ROOT:-/usr/local/etc/xray}"
+ASSET_DIR="${XRAY_MANAGER_ASSET_DIR:-/usr/local/share/xray}"
+LOG_DIR="${XRAY_MANAGER_LOG_DIR:-/var/log/xray}"
+STATE_DIR="${XRAY_MANAGER_STATE_DIR:-/etc/xray-manager}"
+LOGROTATE_FILE="${XRAY_MANAGER_LOGROTATE_FILE:-/etc/logrotate.d/xray-manager}"
+CRON_LOGROTATE_FILE="${XRAY_MANAGER_CRON_LOGROTATE_FILE:-/etc/periodic/daily/xray-manager-logrotate}"
+BBR_SYSCTL_FILE="${XRAY_MANAGER_BBR_SYSCTL_FILE:-/etc/sysctl.d/99-xray-bbr.conf}"
+SYSTEMD_UNIT_DIR="${XRAY_MANAGER_SYSTEMD_UNIT_DIR:-/etc/systemd/system}"
+OPENRC_INIT_FILE="${XRAY_MANAGER_OPENRC_INIT_FILE:-/etc/init.d/xray}"
+OPENRC_CONF_FILE="${XRAY_MANAGER_OPENRC_CONF_FILE:-/etc/conf.d/xray}"
 DOWNLOAD_PROXY="${XRAY_DOWNLOAD_PROXY:-}"
 LOCK_DIR="${XRAY_MANAGER_LOCK_DIR:-/run/xray-manager.lock}"
 ALLOW_DOWNGRADE=0
@@ -39,6 +50,8 @@ Usage:
   xraym --self-update       从 GitHub 仓库更新 Launcher + Core
   xraym --self-update [--allow-downgrade]
   xraym --rollback          切换到已校验的本地上一版本
+  xraym --uninstall [--manager-only | --purge] [--yes] [--dry-run]
+                            卸载 Xray Manager 与（可选）Xray-core/数据
   xraym --version           查看项目与核心版本
   xraym --help              查看帮助
 
@@ -661,6 +674,264 @@ print_version() {
   fi
 }
 
+uninstall_safe_path_guard() {
+  local raw="$1" path
+  [[ -n "$raw" ]] || {
+    err "卸载目标路径为空，已中止。"
+    return 1
+  }
+  path="${raw%/}"
+  [[ -n "$path" ]] || path="/"
+  case "$path" in
+    /|/bin|/boot|/dev|/etc|/etc/logrotate.d|/etc/periodic|/etc/periodic/daily|\
+    /etc/sysctl.d|/etc/systemd|/etc/systemd/system|/etc/init.d|/etc/conf.d|\
+    /home|/lib|/lib64|/opt|/proc|/root|/run|/sbin|/sys|/tmp|/usr|\
+    /usr/bin|/usr/lib|/usr/local|/usr/local/bin|/usr/local/etc|\
+    /usr/local/lib|/usr/local/sbin|/usr/local/share|/var|/var/log)
+      err "拒绝删除系统关键目录：$raw"
+      return 1
+      ;;
+  esac
+}
+
+uninstall_remove_ufw_rules() {
+  [[ "${XRAY_MANAGER_UNINSTALL_SKIP_UFW:-0}" != "1" ]] || return 0
+  command -v ufw >/dev/null 2>&1 || return 0
+  local numbered nums num removed=0
+  numbered="$(run_priv ufw status numbered 2>/dev/null || true)"
+  [[ -n "$numbered" ]] || return 0
+  nums="$(
+    awk '
+      /(XrayManager:|xray-manager:)/ && match($0, /^[[:space:]]*\[[[:space:]]*[0-9]+\]/) {
+        s = substr($0, RSTART, RLENGTH)
+        gsub(/[^0-9]/, "", s)
+        if (s != "") print s
+      }
+    ' <<<"$numbered" | sort -rn
+  )"
+  while IFS= read -r num; do
+    [[ -n "$num" ]] || continue
+    if run_priv ufw --force delete "$num" >/dev/null 2>&1; then
+      removed=$((removed + 1))
+    else
+      warn "无法删除 UFW 规则编号 #$num"
+    fi
+  done <<<"$nums"
+  if (( removed > 0 )); then
+    ok "已清理 $removed 条 Xray Manager 创建的 UFW 规则（保留 SSH 与用户规则）。"
+  fi
+}
+
+uninstall_remove_bbr_sysctl() {
+  [[ -f "$BBR_SYSCTL_FILE" && ! -L "$BBR_SYSCTL_FILE" ]] || return 0
+  if grep -Fq '# Managed by xray-manager' "$BBR_SYSCTL_FILE" 2>/dev/null; then
+    run_priv rm -f "$BBR_SYSCTL_FILE"
+    ok "已删除受管 BBR 配置：$BBR_SYSCTL_FILE"
+  else
+    warn "跳过非 Xray Manager 管理的 BBR 配置：$BBR_SYSCTL_FILE"
+  fi
+}
+
+uninstall_stop_and_remove_service() {
+  local unit_dropin_dir
+  if [[ "${XRAY_MANAGER_UNINSTALL_SKIP_INIT:-0}" != "1" ]]; then
+    if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+      run_priv systemctl stop xray >/dev/null 2>&1 || true
+      run_priv systemctl disable xray >/dev/null 2>&1 || true
+    elif command -v rc-service >/dev/null 2>&1; then
+      run_priv rc-service xray stop >/dev/null 2>&1 || true
+      if command -v rc-update >/dev/null 2>&1; then
+        run_priv rc-update del xray default >/dev/null 2>&1 || true
+        run_priv rc-update del xray >/dev/null 2>&1 || true
+      fi
+    fi
+  fi
+
+  unit_dropin_dir="$SYSTEMD_UNIT_DIR/xray.service.d"
+  run_priv rm -f \
+    "$SYSTEMD_UNIT_DIR/xray.service" \
+    "$SYSTEMD_UNIT_DIR/xray@.service" \
+    "$unit_dropin_dir/20-xray-manager-offline.conf" \
+    "$OPENRC_INIT_FILE" \
+    "$OPENRC_CONF_FILE"
+  if [[ -d "$unit_dropin_dir" ]]; then
+    run_priv rmdir "$unit_dropin_dir" 2>/dev/null || true
+  fi
+  if [[ "${XRAY_MANAGER_UNINSTALL_SKIP_INIT:-0}" != "1" ]] &&
+     command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    run_priv systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
+  ok "已停止并移除 Xray 服务单元。"
+}
+
+uninstall_manager() {
+  local mode="" explicit_mode=0 assume_yes=0 dry_run=0 arg choice ans confirm_word
+  manager_layout_paths
+
+  while (($#)); do
+    arg="$1"
+    case "$arg" in
+      --manager-only)
+        if [[ -n "$mode" && "$mode" != "manager-only" ]]; then
+          err "--manager-only 与 --$mode 不能同时使用。"
+          return 2
+        fi
+        mode="manager-only"
+        explicit_mode=1
+        shift
+        ;;
+      --purge)
+        if [[ -n "$mode" && "$mode" != "purge" ]]; then
+          err "--purge 与 --$mode 不能同时使用。"
+          return 2
+        fi
+        mode="purge"
+        explicit_mode=1
+        shift
+        ;;
+      --yes|-y)
+        assume_yes=1
+        shift
+        ;;
+      --dry-run)
+        dry_run=1
+        shift
+        ;;
+      *)
+        err "未知卸载参数：$arg"
+        usage
+        return 2
+        ;;
+    esac
+  done
+
+  if (( ! explicit_mode )); then
+    if (( assume_yes || dry_run )); then
+      mode="standard"
+    else
+      echo
+      echo "========== 卸载 Xray Manager =========="
+      echo "1) 仅卸载 Xray Manager（保留 Xray-core、服务、配置、证书与备份）"
+      echo "2) 标准卸载（卸载 Manager + Xray-core 与服务，保留配置、证书、日志与备份）"
+      echo "3) 完全清理（--purge：额外删除配置、证书、日志、备份、受管 UFW 规则与 BBR 配置）"
+      echo "0) 取消"
+      read -r -p "请选择 [2]: " choice || true
+      case "${choice:-2}" in
+        1) mode="manager-only" ;;
+        2) mode="standard" ;;
+        3) mode="purge" ;;
+        0) info "已取消卸载。"; return 0 ;;
+        *) err "无效选择：${choice:-}"; return 1 ;;
+      esac
+    fi
+  fi
+
+  uninstall_safe_path_guard "$INSTALL_PATH" || return 1
+  uninstall_safe_path_guard "$CORE_PATH" || return 1
+  uninstall_safe_path_guard "$LIB_DIR" || return 1
+  if [[ "$mode" == "standard" || "$mode" == "purge" ]]; then
+    uninstall_safe_path_guard "$XRAY_BIN" || return 1
+    uninstall_safe_path_guard "$ASSET_DIR" || return 1
+    uninstall_safe_path_guard "$LOGROTATE_FILE" || return 1
+    uninstall_safe_path_guard "$CRON_LOGROTATE_FILE" || return 1
+    uninstall_safe_path_guard "$SYSTEMD_UNIT_DIR/xray.service" || return 1
+    uninstall_safe_path_guard "$OPENRC_INIT_FILE" || return 1
+    uninstall_safe_path_guard "$OPENRC_CONF_FILE" || return 1
+  fi
+  if [[ "$mode" == "purge" ]]; then
+    uninstall_safe_path_guard "$XRAY_ROOT" || return 1
+    uninstall_safe_path_guard "$LOG_DIR" || return 1
+    uninstall_safe_path_guard "$STATE_DIR" || return 1
+    uninstall_safe_path_guard "$BBR_SYSCTL_FILE" || return 1
+  fi
+
+  echo
+  info "卸载模式：$mode"
+  echo "将移除："
+  echo "  - Launcher       : $INSTALL_PATH"
+  if [[ "$CORE_PATH" != "$LIB_DIR/"* ]]; then
+    echo "  - Core           : $CORE_PATH"
+  fi
+  echo "  - 发布目录       : $LIB_DIR"
+  case "$mode" in
+    manager-only)
+      echo "将保留："
+      echo "  - Xray 二进制/资源: $XRAY_BIN, $ASSET_DIR"
+      echo "  - Xray 服务与配置 : $XRAY_ROOT, $LOG_DIR, $STATE_DIR"
+      ;;
+    standard)
+      echo "  - Xray 服务单元  : systemd/OpenRC xray 服务"
+      echo "  - Xray 二进制    : $XRAY_BIN"
+      echo "  - GeoData 资源   : $ASSET_DIR/geoip.dat, $ASSET_DIR/geosite.dat"
+      echo "  - 日志轮转配置   : $LOGROTATE_FILE, $CRON_LOGROTATE_FILE"
+      echo "将保留："
+      echo "  - 配置与证书     : $XRAY_ROOT"
+      echo "  - 日志目录       : $LOG_DIR"
+      echo "  - 状态与备份     : $STATE_DIR"
+      echo "  - 防火墙/BBR     : UFW 规则与 $BBR_SYSCTL_FILE"
+      ;;
+    purge)
+      echo "  - Xray 服务单元  : systemd/OpenRC xray 服务"
+      echo "  - Xray 二进制    : $XRAY_BIN"
+      echo "  - GeoData 资源   : $ASSET_DIR/geoip.dat, $ASSET_DIR/geosite.dat"
+      echo "  - 日志轮转配置   : $LOGROTATE_FILE, $CRON_LOGROTATE_FILE"
+      echo "  - 受管 UFW 规则  : 仅带 XrayManager:/xray-manager: 注释的规则"
+      echo "  - 受管 BBR 配置  : $BBR_SYSCTL_FILE（若由本脚本生成）"
+      echo "  - 配置与证书     : $XRAY_ROOT"
+      echo "  - 日志目录       : $LOG_DIR"
+      echo "  - 状态与备份     : $STATE_DIR"
+      echo "将保留："
+      echo "  - acme.sh 目录、系统软件包、SSH 与用户自建 UFW 规则"
+      ;;
+  esac
+  echo
+
+  if (( dry_run )); then
+    ok "Dry-run 模式：未对系统做任何修改。"
+    return 0
+  fi
+
+  if (( ! assume_yes )); then
+    if [[ "$mode" == "purge" ]]; then
+      warn "完全清理将永久删除配置、TLS 证书、WireGuard 客户端资料与全部备份！"
+      read -r -p "请输入 UNINSTALL 以确认完全清理: " confirm_word || true
+      [[ "$confirm_word" == "UNINSTALL" ]] || {
+        warn "输入不匹配，已取消卸载。"
+        return 1
+      }
+    else
+      read -r -p "确认继续执行卸载（${mode}）？ [y/N]: " ans || true
+      [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]] || {
+        info "已取消卸载。"
+        return 0
+      }
+    fi
+  fi
+
+  if [[ "$mode" == "standard" || "$mode" == "purge" ]]; then
+    uninstall_stop_and_remove_service
+    run_priv rm -f "$XRAY_BIN" "$ASSET_DIR/geoip.dat" "$ASSET_DIR/geosite.dat" \
+      "$LOGROTATE_FILE" "$CRON_LOGROTATE_FILE"
+    if [[ -d "$ASSET_DIR" ]]; then
+      run_priv rmdir "$ASSET_DIR" 2>/dev/null || true
+    fi
+  fi
+
+  if [[ "$mode" == "purge" ]]; then
+    uninstall_remove_ufw_rules
+    uninstall_remove_bbr_sysctl
+    run_priv rm -rf "$XRAY_ROOT" "$LOG_DIR" "$STATE_DIR"
+  fi
+
+  run_priv rm -f "$INSTALL_PATH"
+  if [[ "$CORE_PATH" != "$LIB_DIR/"* ]]; then
+    run_priv rm -f "$CORE_PATH"
+  fi
+  run_priv rm -rf "$LIB_DIR"
+
+  ok "Xray Manager 卸载完成（模式：$mode）。"
+}
+
 run_core() {
   local self_dir
   manager_layout_paths
@@ -683,18 +954,23 @@ if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
   return 0
 fi
 
-case "${2:-}" in
-  "") ;;
-  --allow-downgrade) ALLOW_DOWNGRADE=1 ;;
-  *) err "未知参数：$2"; usage; exit 2 ;;
-esac
-
 case "${1:-}" in
   --self-update|update-manager)
+    case "${2:-}" in
+      "") ;;
+      --allow-downgrade) ALLOW_DOWNGRADE=1 ;;
+      *) err "未知参数：$2"; usage; exit 2 ;;
+    esac
+    [[ $# -le 2 ]] || { err "未知参数：$3"; usage; exit 2; }
     with_manager_lock "Manager 自更新" self_update
     ;;
   --rollback)
+    [[ $# -eq 1 ]] || { err "未知参数：$2"; usage; exit 2; }
     with_manager_lock "Manager 回滚" rollback_manager
+    ;;
+  --uninstall)
+    shift
+    with_manager_lock "卸载 Xray Manager" uninstall_manager "$@"
     ;;
   --version|-V)
     print_version

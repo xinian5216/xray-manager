@@ -14,7 +14,7 @@ set -Eeuo pipefail
 IFS=$'\n\t'
 umask 027
 
-SCRIPT_VERSION="1.9.1"
+SCRIPT_VERSION="1.10.0"
 XRAY_BIN="/usr/local/bin/xray"
 XRAY_ROOT="/usr/local/etc/xray"
 CONF_DIR="${XRAY_ROOT}/conf.d"
@@ -5373,8 +5373,8 @@ find_outbound_file() {
 list_outbounds() {
   ensure_layout
   local found=0 f
-  printf "\n%-24s %-14s %-32s %-8s\n" "TAG" "PROTOCOL" "SERVER / ENDPOINT" "PORT"
-  printf "%-24s %-14s %-32s %-8s\n" "------------------------" "--------------" "--------------------------------" "--------"
+  printf "\n%-24s %-14s %-30s %-8s %-18s\n" "TAG" "PROTOCOL" "SERVER / ENDPOINT" "PORT" "DIALER"
+  printf "%-24s %-14s %-30s %-8s %-18s\n" "------------------------" "--------------" "------------------------------" "--------" "------------------"
   shopt -s nullglob
   for f in "$CONF_DIR"/*.json; do
     if jq -e '.outbounds | type == "array"' "$f" >/dev/null 2>&1; then
@@ -5389,16 +5389,17 @@ list_outbounds() {
             (
               if (.settings.address | type) == "array"
               then (.settings.address | join(","))
-              else .settings.address
+              else (.settings.address // .settings.vnext[0].address // .settings.servers[0].address)
               end
             ) //
             "-"
           ),
-          ((.settings.port // "-") | tostring)
+          ((.settings.port // .settings.vnext[0].port // .settings.servers[0].port // "-") | tostring),
+          (.streamSettings.sockopt.dialerProxy // "-")
         ] | @tsv
       ' "$f" 2>/dev/null |
-      while IFS=$'\t' read -r tag protocol server port; do
-        printf "%-24s %-14s %-32s %-8s\n" "$tag" "$protocol" "$server" "$port"
+      while IFS=$'\t' read -r tag protocol server port dialer; do
+        printf "%-24s %-14s %-30s %-8s %-18s\n" "$tag" "$protocol" "$server" "$port" "$dialer"
       done
     fi
   done
@@ -5817,13 +5818,1029 @@ import_custom_outbound() {
   safe_write_outbound "$tag" "$json"
 }
 
+urldecode() {
+  local raw="$1" i=0 len hex byte out=""
+  len=${#raw}
+  while (( i < len )); do
+    if [[ "${raw:i:1}" == "%" && $((i + 2)) -lt len ]] &&
+       [[ "${raw:i+1:2}" =~ ^[0-9A-Fa-f]{2}$ ]]; then
+      hex="${raw:i+1:2}"
+      [[ "${hex,,}" != "00" ]] || return 1
+      printf -v byte '%b' "\\x${hex}"
+      out+="$byte"
+      i=$((i + 3))
+    else
+      out+="${raw:i:1}"
+      i=$((i + 1))
+    fi
+  done
+  printf '%s' "$out"
+}
+
+base64_decode_flexible() {
+  local input="$1" rem
+  input="${input//[[:space:]]/}"
+  [[ -n "$input" ]] || return 1
+  input="${input//-/+}"
+  input="${input//_//}"
+  rem=$(( ${#input} % 4 ))
+  case "$rem" in
+    0) ;;
+    2) input+="==" ;;
+    3) input+="=" ;;
+    *) return 1 ;;
+  esac
+  printf '%s' "$input" | base64 -d 2>/dev/null
+}
+
+PARSED_URI_HOST=""
+PARSED_URI_PORT=""
+split_uri_host_port() {
+  local hostport="${1%/}" host="" port=""
+  PARSED_URI_HOST=""
+  PARSED_URI_PORT=""
+  if [[ "$hostport" =~ ^\[([^\]]+)\]:([0-9]+)$ ]]; then
+    host="${BASH_REMATCH[1]}"
+    port="${BASH_REMATCH[2]}"
+  elif [[ "$hostport" =~ ^([^:\[\]]+):([0-9]+)$ ]]; then
+    host="${BASH_REMATCH[1]}"
+    port="${BASH_REMATCH[2]}"
+  else
+    return 1
+  fi
+  [[ -n "$host" ]] || return 1
+  if ! [[ "$port" =~ ^[0-9]+$ ]] || (( 10#$port < 1 || 10#$port > 65535 )); then
+    return 1
+  fi
+  PARSED_URI_HOST="$host"
+  PARSED_URI_PORT="$((10#$port))"
+}
+
+outbound_get_dialer_proxy() {
+  local tag="$1" file
+  file="$(find_outbound_file "$tag" || true)"
+  [[ -n "$file" ]] || return 0
+  jq -r --arg tag "$tag" '
+    .outbounds[]? | select(.tag == $tag) | .streamSettings.sockopt.dialerProxy // empty
+  ' "$file" 2>/dev/null | head -n1
+}
+
+outbound_dialer_would_cycle() {
+  local tag="$1" current="$2" next depth=0
+  local -a visited=("$tag")
+  while [[ -n "$current" ]]; do
+    local seen
+    for seen in "${visited[@]}"; do
+      [[ "$seen" == "$current" ]] && return 0
+    done
+    visited+=("$current")
+    depth=$((depth + 1))
+    (( depth <= 32 )) || return 0
+    next="$(outbound_get_dialer_proxy "$current")"
+    current="$next"
+  done
+  return 1
+}
+
+validate_outbound_dialer_proxy() {
+  local tag="$1" dialer="$2"
+  [[ -n "$dialer" ]] || return 0
+  if [[ "$dialer" == "block" ]]; then
+    err "dialerProxy 不能指向 block 出站。"
+    return 1
+  fi
+  if [[ -n "$tag" && "$dialer" == "$tag" ]]; then
+    err "dialerProxy 不能指向当前出站自身（$tag）。"
+    return 1
+  fi
+  if ! outbound_tag_exists "$dialer"; then
+    err "未找到前置链式出站：$dialer"
+    return 1
+  fi
+  if [[ -n "$tag" ]] && outbound_dialer_would_cycle "$tag" "$dialer"; then
+    err "dialerProxy 配置会形成环形依赖（$tag -> $dialer）。"
+    return 1
+  fi
+}
+
+apply_outbound_dialer_proxy_json() {
+  local json="$1" dialer="$2"
+  jq -cn --argjson cfg "$json" --arg dialer "$dialer" '
+    $cfg | .outbounds[0] |= (
+      if $dialer != "" then
+        .streamSettings = (
+          (.streamSettings // {})
+          | .sockopt = ((.sockopt // {}) + {dialerProxy: $dialer})
+        )
+      else
+        if (.streamSettings? | type) == "object" then
+          (if (.streamSettings.sockopt? | type) == "object" then
+            .streamSettings.sockopt |= del(.dialerProxy)
+          else . end)
+          | (if (.streamSettings.sockopt? | type) == "object" and (.streamSettings.sockopt | length) == 0 then
+              .streamSettings |= del(.sockopt)
+            else . end)
+          | (if (.streamSettings | length) == 0 then
+              del(.streamSettings)
+            else . end)
+        else . end
+      end
+    )
+  '
+}
+
+ask_outbound_dialer_proxy() {
+  local self_tag="$1" dialer
+  while true; do
+    dialer="$(ask_default "前置链式出站 dialerProxy（留空直连）" "")"
+    [[ -n "$dialer" ]] || { printf ''; return 0; }
+    if validate_outbound_dialer_proxy "$self_tag" "$dialer"; then
+      printf '%s' "$dialer"
+      return 0
+    fi
+  done
+}
+
+configure_outbound_dialer_proxy() {
+  need_xray || return 1
+  local tag="${1:-}" dialer="${2:-}" file current next outbound_obj
+  if [[ -z "$tag" ]]; then
+    list_outbounds >&2
+    tag="$(ask_required "输入要配置链式代理的出站 Tag")"
+  fi
+  case "$tag" in
+    direct|block)
+      err "direct / block 是基础出站，不能配置 dialerProxy。"
+      return 1
+      ;;
+  esac
+  file="$(find_outbound_file "$tag" || true)"
+  [[ -n "$file" ]] || { err "未找到出站：$tag"; return 1; }
+  [[ "$(basename "$file")" == 20_outbound_*_tail.json ]] || {
+    err "该出站不是由新版出站管理器创建，拒绝自动修改：$file"
+    return 1
+  }
+
+  current="$(outbound_get_dialer_proxy "$tag")"
+  if (( $# < 2 )); then
+    info "当前出站 $tag 的 dialerProxy：${current:-<未设置>}"
+    list_outbounds >&2
+    dialer="$(ask_default "输入前置出站 Tag（输入 none 清除）" "${current:-none}")"
+  fi
+  if [[ "${dialer,,}" == "none" || "$dialer" == "-" ]]; then
+    dialer=""
+  fi
+  if [[ -n "$dialer" ]]; then
+    validate_outbound_dialer_proxy "$tag" "$dialer" || return 1
+  fi
+
+  outbound_obj="$(jq -c --arg tag "$tag" '{outbounds:[(.outbounds[] | select(.tag == $tag))]}' "$file")"
+  next="$(apply_outbound_dialer_proxy_json "$outbound_obj" "$dialer")"
+  if [[ -n "$dialer" ]]; then
+    safe_write_config_file "$(basename "$file")" "$next" "已设置出站 $tag 的 dialerProxy -> $dialer"
+  else
+    safe_write_config_file "$(basename "$file")" "$next" "已清除出站 $tag 的 dialerProxy"
+  fi
+}
+
+normalize_outbound_transport() {
+  case "${1,,}" in
+    ""|tcp|raw) printf 'raw' ;;
+    ws|websocket) printf 'websocket' ;;
+    splithttp|xhttp) printf 'xhttp' ;;
+    grpc) printf 'grpc' ;;
+    httpupgrade) printf 'httpupgrade' ;;
+    *) return 1 ;;
+  esac
+}
+
+build_outbound_stream_json() {
+  local raw_transport="${1:-raw}" security="${2:-none}" sni="${3:-}" fp="${4:-}"
+  local alpn_csv="${5:-}" allow_insecure="${6:-false}" pbk="${7:-}" sid="${8:-}"
+  local spx="${9:-}" path="${10:-}" host="${11:-}" mode="${12:-}"
+  local service_name="${13:-}" authority="${14:-}" xhttp_extra="${15:-}" dialer="${16:-}"
+  local transport alpn_json extra_json
+
+  transport="$(normalize_outbound_transport "$raw_transport")" || {
+    err "不支持的出站传输协议：$raw_transport"
+    return 1
+  }
+  security="${security,,}"
+  [[ -n "$security" ]] || security="none"
+  case "$security" in
+    none|tls|reality) ;;
+    *)
+      err "不支持的出站传输安全：$security"
+      return 1
+      ;;
+  esac
+  [[ "$allow_insecure" == "true" || "$allow_insecure" == "false" ]] || allow_insecure="false"
+
+  alpn_json="[]"
+  if [[ -n "$alpn_csv" ]]; then
+    alpn_json="$(csv_to_json_array "$alpn_csv")"
+  fi
+
+  extra_json="null"
+  if [[ -n "$xhttp_extra" ]]; then
+    jq -e 'type == "object"' >/dev/null 2>&1 <<<"$xhttp_extra" || {
+      err "XHTTP extra 参数不是有效的 JSON 对象。"
+      return 1
+    }
+    extra_json="$xhttp_extra"
+  fi
+
+  if [[ "$security" == "reality" ]]; then
+    [[ -n "$pbk" ]] || { err "REALITY 出站缺少公钥 pbk/publicKey。"; return 1; }
+    [[ -n "$sni" ]] || { err "REALITY 出站缺少 serverName / sni。"; return 1; }
+    [[ -n "$fp" ]] || fp="chrome"
+  fi
+
+  jq -cn \
+    --arg transport "$transport" \
+    --arg security "$security" \
+    --arg sni "$sni" \
+    --arg fp "$fp" \
+    --argjson alpn "$alpn_json" \
+    --argjson insecure "$allow_insecure" \
+    --arg pbk "$pbk" \
+    --arg sid "$sid" \
+    --arg spx "$spx" \
+    --arg path "${path:-/}" \
+    --arg host "$host" \
+    --arg mode "$mode" \
+    --arg service "$service_name" \
+    --arg authority "$authority" \
+    --argjson extra "$extra_json" \
+    --arg dialer "$dialer" '
+    {
+      network: $transport,
+      security: $security
+    }
+    + (
+      if $transport == "xhttp" then
+        {
+          xhttpSettings: (
+            {path: $path}
+            + (if $host == "" then {} else {host: $host} end)
+            + (if $mode == "" then {} else {mode: $mode} end)
+            + (if $extra == null then {} else {extra: $extra} end)
+          )
+        }
+      elif $transport == "grpc" then
+        {
+          grpcSettings: (
+            (if $service == "" then {} else {serviceName: $service} end)
+            + (if $mode == "multi" then {multiMode: true} else {} end)
+            + (if $authority == "" then {} else {authority: $authority} end)
+          )
+        }
+      elif $transport == "websocket" then
+        {
+          wsSettings: (
+            {path: $path}
+            + (if $host == "" then {} else {host: $host} end)
+          )
+        }
+      elif $transport == "httpupgrade" then
+        {
+          httpupgradeSettings: (
+            {path: $path}
+            + (if $host == "" then {} else {host: $host} end)
+          )
+        }
+      else {} end
+    )
+    + (
+      if $security == "tls" then
+        {
+          tlsSettings: (
+            {}
+            + (if $sni == "" then {} else {serverName: $sni} end)
+            + (if $fp == "" then {} else {fingerprint: $fp} end)
+            + (if ($alpn | length) == 0 then {} else {alpn: $alpn} end)
+            + (if $insecure then {allowInsecure: true} else {} end)
+          )
+        }
+      elif $security == "reality" then
+        {
+          realitySettings: (
+            {
+              serverName: $sni,
+              fingerprint: $fp,
+              publicKey: $pbk,
+              shortId: $sid
+            }
+            + (if $spx == "" then {} else {spiderX: $spx} end)
+          )
+        }
+      else {} end
+    )
+    + (if $dialer == "" then {} else {sockopt: {dialerProxy: $dialer}} end)
+  '
+}
+
+OUTBOUND_STREAM_JSON="{}"
+OUTBOUND_TRANSPORT="raw"
+OUTBOUND_SECURITY="none"
+choose_outbound_stream_interactive() {
+  local protocol="$1" address="$2"
+  local t_choice s_choice path="" host="" mode="" service="" authority=""
+  local sni="" fp="" alpn="" insecure_choice allow_insecure="false" pbk="" sid="" spx=""
+
+  echo
+  echo "传输方式："
+  echo "1) RAW (TCP)"
+  echo "2) XHTTP"
+  echo "3) gRPC"
+  echo "4) WebSocket"
+  echo "5) HTTPUpgrade"
+  read -r -p "请选择 [1]: " t_choice || true
+  case "${t_choice:-1}" in
+    2)
+      OUTBOUND_TRANSPORT="xhttp"
+      path="$(ask_default "XHTTP Path" "/")"
+      host="$(ask_default "XHTTP Host（留空不设）" "")"
+      mode="$(ask_default "XHTTP mode（auto/packet-up/stream-up，可留空）" "")"
+      ;;
+    3)
+      OUTBOUND_TRANSPORT="grpc"
+      service="$(ask_required "gRPC serviceName")"
+      authority="$(ask_default "gRPC authority（留空不设）" "")"
+      ;;
+    4)
+      OUTBOUND_TRANSPORT="websocket"
+      path="$(ask_default "WebSocket Path" "/")"
+      host="$(ask_default "WebSocket Host（留空不设）" "")"
+      ;;
+    5)
+      OUTBOUND_TRANSPORT="httpupgrade"
+      path="$(ask_default "HTTPUpgrade Path" "/")"
+      host="$(ask_default "HTTPUpgrade Host（留空不设）" "")"
+      ;;
+    *)
+      OUTBOUND_TRANSPORT="raw"
+      ;;
+  esac
+
+  echo
+  if [[ "$protocol" == "vless" && ( "$OUTBOUND_TRANSPORT" == "raw" || "$OUTBOUND_TRANSPORT" == "xhttp" || "$OUTBOUND_TRANSPORT" == "grpc" ) ]]; then
+    echo "传输安全："
+    echo "1) REALITY"
+    echo "2) TLS"
+    echo "3) none"
+    read -r -p "请选择 [1]: " s_choice || true
+    s_choice="${s_choice:-1}"
+  else
+    echo "传输安全："
+    echo "1) TLS"
+    echo "2) none"
+    read -r -p "请选择 [1]: " s_choice || true
+    s_choice="${s_choice:-1}"
+    if [[ "$s_choice" == "1" ]]; then
+      s_choice="2"
+    elif [[ "$s_choice" == "2" ]]; then
+      s_choice="3"
+    fi
+  fi
+
+  case "$s_choice" in
+    1)
+      OUTBOUND_SECURITY="reality"
+      sni="$(ask_default "REALITY SNI (serverName)" "$address")"
+      pbk="$(ask_required "REALITY PublicKey (pbk)")"
+      sid="$(ask_default "REALITY ShortId (sid，可留空)" "")"
+      fp="$(ask_default "uTLS 指纹 fingerprint" "chrome")"
+      spx="$(ask_default "REALITY spiderX（可留空）" "")"
+      ;;
+    2)
+      OUTBOUND_SECURITY="tls"
+      sni="$(ask_default "TLS SNI (serverName)" "$address")"
+      fp="$(ask_default "uTLS 指纹 fingerprint（可留空）" "chrome")"
+      alpn="$(ask_default "ALPN（逗号分隔，可留空）" "")"
+      insecure_choice="$(ask_default "跳过 TLS 证书校验（allowInsecure）y / n" "n")"
+      if [[ "${insecure_choice,,}" == "y" || "${insecure_choice,,}" == "yes" ]]; then
+        allow_insecure="true"
+        warn "已启用 allowInsecure=true，请仅用于测试或自签证书节点。"
+      fi
+      ;;
+    3)
+      OUTBOUND_SECURITY="none"
+      ;;
+    *)
+      err "无效安全选项。"
+      return 1
+      ;;
+  esac
+
+  OUTBOUND_STREAM_JSON="$(build_outbound_stream_json \
+    "$OUTBOUND_TRANSPORT" "$OUTBOUND_SECURITY" \
+    "$sni" "$fp" "$alpn" "$allow_insecure" \
+    "$pbk" "$sid" "$spx" "$path" "$host" "$mode" "$service" "$authority" "" "")"
+}
+
+build_vless_outbound_json() {
+  local tag="$1" address="$2" port="$3" uuid="$4"
+  local encryption="${5:-none}" flow="${6:-}" stream_json="${7:-}"
+  [[ -n "$stream_json" ]] || stream_json='{"network":"raw","security":"none"}'
+  [[ -n "$address" ]] || { err "VLESS 出站地址不能为空。"; return 1; }
+  [[ "$port" =~ ^[0-9]+$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) || {
+    err "VLESS 出站端口无效：$port"
+    return 1
+  }
+  [[ -n "$uuid" ]] || { err "VLESS 出站 UUID 不能为空。"; return 1; }
+  [[ -n "$encryption" ]] || encryption="none"
+  jq -cn \
+    --arg tag "$tag" \
+    --arg address "$address" \
+    --argjson port "$((10#$port))" \
+    --arg id "$uuid" \
+    --arg encryption "$encryption" \
+    --arg flow "$flow" \
+    --argjson stream "$stream_json" '
+    {
+      outbounds: [
+        {
+          tag: $tag,
+          protocol: "vless",
+          settings: (
+            {
+              address: $address,
+              port: $port,
+              id: $id,
+              encryption: $encryption
+            }
+            + (if $flow == "" then {} else {flow: $flow} end)
+          ),
+          streamSettings: $stream
+        }
+      ]
+    }
+  '
+}
+
+add_vless_outbound() {
+  need_xray || return 1
+  local tag address port uuid encryption flow="" dialer stream json
+  tag="$(ask_named_tag "出站" "vless-out")"
+  address="$(ask_required "对端服务器域名/IP")"
+  port="$(ask_port "对端端口" "443")"
+  uuid="$(ask_required "用户 UUID")"
+  encryption="$(ask_default "VLESS encryption" "none")"
+  choose_outbound_stream_interactive "vless" "$address" || return 1
+  if [[ "$OUTBOUND_TRANSPORT" == "raw" && ( "$OUTBOUND_SECURITY" == "reality" || "$OUTBOUND_SECURITY" == "tls" ) ]]; then
+    flow="$(ask_default "流控 flow（无需留空或输 none）" "xtls-rprx-vision")"
+    [[ "${flow,,}" == "none" ]] && flow=""
+  fi
+  dialer="$(ask_outbound_dialer_proxy "$tag")" || return 1
+  stream="$OUTBOUND_STREAM_JSON"
+  json="$(build_vless_outbound_json "$tag" "$address" "$port" "$uuid" "$encryption" "$flow" "$stream")" || return 1
+  if [[ -n "$dialer" ]]; then
+    json="$(apply_outbound_dialer_proxy_json "$json" "$dialer")"
+  fi
+  safe_write_outbound "$tag" "$json"
+}
+
+build_vmess_outbound_json() {
+  local tag="$1" address="$2" port="$3" uuid="$4"
+  local cipher="${5:-auto}" stream_json="${6:-}"
+  [[ -n "$stream_json" ]] || stream_json='{"network":"raw","security":"none"}'
+  [[ -n "$address" ]] || { err "VMess 出站地址不能为空。"; return 1; }
+  [[ "$port" =~ ^[0-9]+$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) || {
+    err "VMess 出站端口无效：$port"
+    return 1
+  }
+  [[ -n "$uuid" ]] || { err "VMess 出站 UUID 不能为空。"; return 1; }
+  [[ -n "$cipher" ]] || cipher="auto"
+  jq -cn \
+    --arg tag "$tag" \
+    --arg address "$address" \
+    --argjson port "$((10#$port))" \
+    --arg id "$uuid" \
+    --arg cipher "$cipher" \
+    --argjson stream "$stream_json" '
+    {
+      outbounds: [
+        {
+          tag: $tag,
+          protocol: "vmess",
+          settings: {
+            address: $address,
+            port: $port,
+            id: $id,
+            security: $cipher
+          },
+          streamSettings: $stream
+        }
+      ]
+    }
+  '
+}
+
+add_vmess_outbound() {
+  need_xray || return 1
+  local tag address port uuid cipher dialer stream json
+  tag="$(ask_named_tag "出站" "vmess-out")"
+  address="$(ask_required "对端服务器域名/IP")"
+  port="$(ask_port "对端端口" "443")"
+  uuid="$(ask_required "用户 UUID")"
+  cipher="$(ask_default "加密方式（auto/aes-128-gcm/chacha20-poly1305/none）" "auto")"
+  choose_outbound_stream_interactive "vmess" "$address" || return 1
+  dialer="$(ask_outbound_dialer_proxy "$tag")" || return 1
+  stream="$OUTBOUND_STREAM_JSON"
+  json="$(build_vmess_outbound_json "$tag" "$address" "$port" "$uuid" "$cipher" "$stream")" || return 1
+  if [[ -n "$dialer" ]]; then
+    json="$(apply_outbound_dialer_proxy_json "$json" "$dialer")"
+  fi
+  safe_write_outbound "$tag" "$json"
+}
+
+build_trojan_outbound_json() {
+  local tag="$1" address="$2" port="$3" password="$4"
+  local stream_json="${5:-}"
+  [[ -n "$stream_json" ]] || stream_json='{"network":"raw","security":"tls"}'
+  [[ -n "$address" ]] || { err "Trojan 出站地址不能为空。"; return 1; }
+  [[ "$port" =~ ^[0-9]+$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) || {
+    err "Trojan 出站端口无效：$port"
+    return 1
+  }
+  [[ -n "$password" ]] || { err "Trojan 出站密码不能为空。"; return 1; }
+  jq -cn \
+    --arg tag "$tag" \
+    --arg address "$address" \
+    --argjson port "$((10#$port))" \
+    --arg password "$password" \
+    --argjson stream "$stream_json" '
+    {
+      outbounds: [
+        {
+          tag: $tag,
+          protocol: "trojan",
+          settings: {
+            address: $address,
+            port: $port,
+            password: $password
+          },
+          streamSettings: $stream
+        }
+      ]
+    }
+  '
+}
+
+add_trojan_outbound() {
+  need_xray || return 1
+  local tag address port password dialer stream json
+  tag="$(ask_named_tag "出站" "trojan-out")"
+  address="$(ask_required "对端服务器域名/IP")"
+  port="$(ask_port "对端端口" "443")"
+  password="$(ask_required "Trojan 密码")"
+  choose_outbound_stream_interactive "trojan" "$address" || return 1
+  dialer="$(ask_outbound_dialer_proxy "$tag")" || return 1
+  stream="$OUTBOUND_STREAM_JSON"
+  json="$(build_trojan_outbound_json "$tag" "$address" "$port" "$password" "$stream")" || return 1
+  if [[ -n "$dialer" ]]; then
+    json="$(apply_outbound_dialer_proxy_json "$json" "$dialer")"
+  fi
+  safe_write_outbound "$tag" "$json"
+}
+
+build_hysteria2_outbound_json() {
+  local tag="$1" address="$2" port="$3" auth="$4"
+  local sni="${5:-}" up="${6:-}" down="${7:-}" allow_insecure="${8:-false}" dialer="${9:-}"
+  [[ -n "$address" ]] || { err "Hysteria2 出站地址不能为空。"; return 1; }
+  [[ "$port" =~ ^[0-9]+$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) || {
+    err "Hysteria2 出站端口无效：$port"
+    return 1
+  }
+  [[ -n "$auth" ]] || { err "Hysteria2 auth 密码不能为空。"; return 1; }
+  [[ -n "$sni" ]] || sni="$address"
+  [[ "$allow_insecure" == "true" || "$allow_insecure" == "false" ]] || allow_insecure="false"
+  [[ "$up" =~ ^[0-9]+$ ]] && up="${up} mbps"
+  [[ "$down" =~ ^[0-9]+$ ]] && down="${down} mbps"
+
+  jq -cn \
+    --arg tag "$tag" \
+    --arg address "$address" \
+    --argjson port "$((10#$port))" \
+    --arg auth "$auth" \
+    --arg sni "$sni" \
+    --arg up "$up" \
+    --arg down "$down" \
+    --argjson insecure "$allow_insecure" \
+    --arg dialer "$dialer" '
+    {
+      outbounds: [
+        {
+          tag: $tag,
+          protocol: "hysteria",
+          settings: {
+            version: 2,
+            address: $address,
+            port: $port
+          },
+          streamSettings: (
+            {
+              network: "hysteria",
+              security: "tls",
+              tlsSettings: (
+                {
+                  serverName: $sni,
+                  alpn: ["h3"]
+                }
+                + (if $insecure then {allowInsecure: true} else {} end)
+              ),
+              hysteriaSettings: {
+                version: 2,
+                auth: $auth
+              }
+            }
+            + (
+              if ($up != "" or $down != "") then
+                {
+                  finalmask: {
+                    quicParams: (
+                      {congestion: "brutal"}
+                      + (if $up == "" then {} else {brutalUp: $up} end)
+                      + (if $down == "" then {} else {brutalDown: $down} end)
+                    )
+                  }
+                }
+              else {} end
+            )
+            + (if $dialer == "" then {} else {sockopt: {dialerProxy: $dialer}} end)
+          )
+        }
+      ]
+    }
+  '
+}
+
+add_hysteria2_outbound() {
+  need_xray || return 1
+  local tag address port auth sni up down insecure_choice allow_insecure="false" dialer json
+  tag="$(ask_named_tag "出站" "hy2-out")"
+  address="$(ask_required "Hysteria2 服务器域名/IP")"
+  port="$(ask_port "对端 UDP 端口" "443")"
+  auth="$(ask_required "Hysteria2 auth 密码")"
+  sni="$(ask_default "TLS SNI (serverName)" "$address")"
+  up="$(ask_default "Brutal 上行速率（留空不限）" "100 mbps")"
+  down="$(ask_default "Brutal 下行速率（留空不限）" "100 mbps")"
+  insecure_choice="$(ask_default "跳过 TLS 证书校验（allowInsecure）y / n" "n")"
+  if [[ "${insecure_choice,,}" == "y" || "${insecure_choice,,}" == "yes" ]]; then
+    allow_insecure="true"
+    warn "已启用 allowInsecure=true，请仅用于测试或自签证书节点。"
+  fi
+  dialer="$(ask_outbound_dialer_proxy "$tag")" || return 1
+  json="$(build_hysteria2_outbound_json "$tag" "$address" "$port" "$auth" "$sni" "$up" "$down" "$allow_insecure" "$dialer")" || return 1
+  safe_write_outbound "$tag" "$json"
+}
+
+SHARE_LINK_IMPORT_REMARK=""
+SHARE_LINK_IMPORT_INSECURE=0
+SHARE_LINK_IMPORT_SCHEME=""
+parse_share_link_to_outbound_json() {
+  local uri="$1" tag="$2" dialer="${3:-}"
+  local trimmed scheme rest remark_enc="" query="" userinfo="" hostport=""
+  local pair raw_k raw_v k v address port stream_json
+  local transport="tcp" security="" sni="" fp="" alpn="" allow_insecure="false"
+  local pbk="" sid="" spx="" path="" host="" mode="" service_name="" authority="" extra=""
+  local uuid="" encryption="none" flow="" cipher="auto" password="" method="" auth=""
+  local up="" down="" obfs="" plugin="" decoded creds user="" pass="" vmess_json
+
+  SHARE_LINK_IMPORT_REMARK=""
+  SHARE_LINK_IMPORT_INSECURE=0
+  SHARE_LINK_IMPORT_SCHEME=""
+
+  trimmed="${uri#"${uri%%[![:space:]]*}"}"
+  trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+  trimmed="${trimmed%$'\r'}"
+  [[ "$trimmed" =~ ^([A-Za-z0-9+.-]+)://(.*)$ ]] || {
+    err "分享链接格式无效，必须包含协议前缀（如 vless://）。"
+    return 1
+  }
+  scheme="${BASH_REMATCH[1],,}"
+  rest="${BASH_REMATCH[2]}"
+  SHARE_LINK_IMPORT_SCHEME="$scheme"
+
+  if [[ "$rest" == *#* ]]; then
+    remark_enc="${rest#*#}"
+    rest="${rest%%#*}"
+    SHARE_LINK_IMPORT_REMARK="$(urldecode "$remark_enc" || printf '%s' "$remark_enc")"
+  fi
+
+  case "$scheme" in
+    vless|trojan)
+      if [[ "$rest" == *\?* ]]; then
+        query="${rest#*\?}"
+        rest="${rest%%\?*}"
+      fi
+      [[ "$rest" == *@* ]] || { err "${scheme}:// 链接缺少认证信息或服务器地址。"; return 1; }
+      userinfo="${rest%@*}"
+      hostport="${rest##*@}"
+      split_uri_host_port "$hostport" || { err "${scheme}:// 服务器地址或端口无效：$hostport"; return 1; }
+      address="$PARSED_URI_HOST"
+      port="$PARSED_URI_PORT"
+
+      if [[ -n "$query" ]]; then
+        IFS='&' read -r -a pairs <<<"$query"
+        for pair in "${pairs[@]}"; do
+          [[ -n "$pair" ]] || continue
+          raw_k="${pair%%=*}"
+          raw_v=""
+          [[ "$pair" == *=* ]] && raw_v="${pair#*=}"
+          k="$(urldecode "$raw_k" || printf '%s' "$raw_k")"
+          v="$(urldecode "$raw_v" || printf '%s' "$raw_v")"
+          case "$k" in
+            type) transport="$v" ;;
+            security) security="$v" ;;
+            sni|peer) sni="$v" ;;
+            fp|fingerprint) fp="$v" ;;
+            alpn) alpn="$v" ;;
+            allowInsecure|insecure)
+              if [[ "$v" == "1" || "${v,,}" == "true" ]]; then
+                allow_insecure="true"
+                SHARE_LINK_IMPORT_INSECURE=1
+              fi
+              ;;
+            pbk|publicKey) pbk="$v" ;;
+            sid|shortId) sid="$v" ;;
+            spx|spiderX) spx="$v" ;;
+            path) path="$v" ;;
+            host) host="$v" ;;
+            mode) mode="$v" ;;
+            serviceName) service_name="$v" ;;
+            authority) authority="$v" ;;
+            extra) extra="$v" ;;
+            encryption) encryption="${v:-none}" ;;
+            flow) flow="$v" ;;
+          esac
+        done
+      fi
+
+      if [[ "$scheme" == "vless" ]]; then
+        uuid="$(urldecode "$userinfo")" || { err "VLESS UUID URL 解码失败。"; return 1; }
+        [[ -n "$security" ]] || security="none"
+        stream_json="$(build_outbound_stream_json \
+          "$transport" "$security" "$sni" "$fp" "$alpn" "$allow_insecure" \
+          "$pbk" "$sid" "$spx" "$path" "$host" "$mode" "$service_name" "$authority" "$extra" "$dialer")" || return 1
+        build_vless_outbound_json "$tag" "$address" "$port" "$uuid" "$encryption" "$flow" "$stream_json"
+      else
+        password="$(urldecode "$userinfo")" || { err "Trojan 密码 URL 解码失败。"; return 1; }
+        [[ -n "$security" ]] || security="tls"
+        if [[ "$security" == "tls" && -z "$sni" ]]; then
+          sni="$address"
+        fi
+        stream_json="$(build_outbound_stream_json \
+          "$transport" "$security" "$sni" "$fp" "$alpn" "$allow_insecure" \
+          "$pbk" "$sid" "$spx" "$path" "$host" "$mode" "$service_name" "$authority" "$extra" "$dialer")" || return 1
+        build_trojan_outbound_json "$tag" "$address" "$port" "$password" "$stream_json"
+      fi
+      ;;
+
+    vmess)
+      vmess_json="$(base64_decode_flexible "$rest" || true)"
+      jq -e 'type == "object"' >/dev/null 2>&1 <<<"$vmess_json" || {
+        err "vmess:// Base64 JSON 解码失败。"
+        return 1
+      }
+      address="$(jq -r '.add // empty' <<<"$vmess_json")"
+      port="$(jq -r '.port // empty | tostring' <<<"$vmess_json")"
+      uuid="$(jq -r '.id // empty' <<<"$vmess_json")"
+      cipher="$(jq -r '.scy // "auto"' <<<"$vmess_json")"
+      transport="$(jq -r '.net // "tcp"' <<<"$vmess_json")"
+      host="$(jq -r '.host // empty' <<<"$vmess_json")"
+      path="$(jq -r '.path // empty' <<<"$vmess_json")"
+      security="$(jq -r '.tls // empty' <<<"$vmess_json")"
+      sni="$(jq -r '.sni // empty' <<<"$vmess_json")"
+      alpn="$(jq -r '.alpn // empty' <<<"$vmess_json")"
+      fp="$(jq -r '.fp // empty' <<<"$vmess_json")"
+      if [[ -z "$SHARE_LINK_IMPORT_REMARK" ]]; then
+        SHARE_LINK_IMPORT_REMARK="$(jq -r '.ps // empty' <<<"$vmess_json")"
+      fi
+      if jq -e '(.allowInsecure == true or .allowInsecure == 1 or .insecure == true or .insecure == 1)' >/dev/null 2>&1 <<<"$vmess_json"; then
+        allow_insecure="true"
+        SHARE_LINK_IMPORT_INSECURE=1
+      fi
+      [[ "${security,,}" == "tls" ]] || security="none"
+      if [[ "${transport,,}" == "grpc" ]]; then
+        service_name="$path"
+        authority="$host"
+        path=""
+        host=""
+      fi
+      stream_json="$(build_outbound_stream_json \
+        "$transport" "$security" "$sni" "$fp" "$alpn" "$allow_insecure" \
+        "" "" "" "$path" "$host" "" "$service_name" "$authority" "" "$dialer")" || return 1
+      build_vmess_outbound_json "$tag" "$address" "$port" "$uuid" "$cipher" "$stream_json"
+      ;;
+
+    ss)
+      if [[ "$rest" == *\?* ]]; then
+        query="${rest#*\?}"
+        rest="${rest%%\?*}"
+        IFS='&' read -r -a pairs <<<"$query"
+        for pair in "${pairs[@]}"; do
+          [[ -n "$pair" ]] || continue
+          raw_k="${pair%%=*}"
+          raw_v=""
+          [[ "$pair" == *=* ]] && raw_v="${pair#*=}"
+          k="$(urldecode "$raw_k" || printf '%s' "$raw_k")"
+          v="$(urldecode "$raw_v" || printf '%s' "$raw_v")"
+          [[ "$k" == "plugin" ]] && plugin="$v"
+        done
+      fi
+      [[ -z "$plugin" ]] || {
+        err "暂不支持带 SIP003 plugin 参数的 ss:// 链接导入：$plugin"
+        return 1
+      }
+      rest="${rest%/}"
+      if [[ "$rest" == *@* ]]; then
+        userinfo="${rest%@*}"
+        hostport="${rest##*@}"
+        if [[ "$userinfo" == *:* ]]; then
+          creds="$(urldecode "$userinfo" || true)"
+        else
+          creds="$(base64_decode_flexible "$userinfo" || true)"
+          if [[ "$creds" != *:* ]]; then
+            creds="$(urldecode "$userinfo" || true)"
+          fi
+        fi
+      else
+        decoded="$(base64_decode_flexible "$rest" || true)"
+        [[ "$decoded" == *@* ]] || { err "ss:// 链接无法解析。"; return 1; }
+        creds="${decoded%@*}"
+        hostport="${decoded##*@}"
+      fi
+      [[ "$creds" == *:* ]] || { err "ss:// 缺少加密方式或密码。"; return 1; }
+      method="${creds%%:*}"
+      password="${creds#*:}"
+      [[ -n "$method" && -n "$password" ]] || { err "ss:// 加密方式或密码为空。"; return 1; }
+      split_uri_host_port "$hostport" || { err "ss:// 服务器地址或端口无效：$hostport"; return 1; }
+      address="$PARSED_URI_HOST"
+      port="$PARSED_URI_PORT"
+
+      jq -cn \
+        --arg tag "$tag" \
+        --arg address "$address" \
+        --argjson port "$port" \
+        --arg method "$method" \
+        --arg password "$password" \
+        --arg dialer "$dialer" '
+        {
+          outbounds: [
+            (
+              {
+                tag: $tag,
+                protocol: "shadowsocks",
+                settings: {
+                  address: $address,
+                  port: $port,
+                  method: $method,
+                  password: $password,
+                  level: 0
+                }
+              }
+              + (if $dialer == "" then {} else {streamSettings: {sockopt: {dialerProxy: $dialer}}} end)
+            )
+          ]
+        }
+      '
+      ;;
+
+    hysteria2|hy2)
+      if [[ "$rest" == *\?* ]]; then
+        query="${rest#*\?}"
+        rest="${rest%%\?*}"
+      fi
+      [[ "$rest" == *@* ]] || { err "${scheme}:// 链接缺少认证密码或服务器地址。"; return 1; }
+      userinfo="${rest%@*}"
+      hostport="${rest##*@}"
+      auth="$(urldecode "$userinfo")" || { err "Hysteria2 认证密码 URL 解码失败。"; return 1; }
+      split_uri_host_port "$hostport" || { err "${scheme}:// 服务器地址或端口无效：$hostport"; return 1; }
+      address="$PARSED_URI_HOST"
+      port="$PARSED_URI_PORT"
+
+      if [[ -n "$query" ]]; then
+        IFS='&' read -r -a pairs <<<"$query"
+        for pair in "${pairs[@]}"; do
+          [[ -n "$pair" ]] || continue
+          raw_k="${pair%%=*}"
+          raw_v=""
+          [[ "$pair" == *=* ]] && raw_v="${pair#*=}"
+          k="$(urldecode "$raw_k" || printf '%s' "$raw_k")"
+          v="$(urldecode "$raw_v" || printf '%s' "$raw_v")"
+          case "$k" in
+            sni) sni="$v" ;;
+            insecure|allowInsecure)
+              if [[ "$v" == "1" || "${v,,}" == "true" ]]; then
+                allow_insecure="true"
+                SHARE_LINK_IMPORT_INSECURE=1
+              fi
+              ;;
+            upmbps|up) up="$v" ;;
+            downmbps|down) down="$v" ;;
+            obfs) obfs="$v" ;;
+          esac
+        done
+      fi
+
+      if [[ -n "$obfs" && "${obfs,,}" != "none" ]]; then
+        err "Hysteria2 分享链接包含 obfs=$obfs，当前向导暂不支持自动导入，请使用自定义 JSON。"
+        return 1
+      fi
+      build_hysteria2_outbound_json "$tag" "$address" "$port" "$auth" "$sni" "$up" "$down" "$allow_insecure" "$dialer"
+      ;;
+
+    socks5|socks|http)
+      rest="${rest%%\?*}"
+      rest="${rest%/}"
+      if [[ "$rest" == *@* ]]; then
+        userinfo="${rest%@*}"
+        hostport="${rest##*@}"
+        if [[ "$userinfo" != *:* ]]; then
+          creds="$(base64_decode_flexible "$userinfo" || true)"
+          [[ "$creds" == *:* ]] && userinfo="$creds"
+        fi
+        if [[ "$userinfo" == *:* ]]; then
+          user="$(urldecode "${userinfo%%:*}" || printf '%s' "${userinfo%%:*}")"
+          pass="$(urldecode "${userinfo#*:}" || printf '%s' "${userinfo#*:}")"
+        else
+          user="$(urldecode "$userinfo" || printf '%s' "$userinfo")"
+        fi
+      else
+        hostport="$rest"
+      fi
+      split_uri_host_port "$hostport" || { err "${scheme}:// 服务器地址或端口无效：$hostport"; return 1; }
+      address="$PARSED_URI_HOST"
+      port="$PARSED_URI_PORT"
+      local proto="$scheme"
+      [[ "$proto" == "socks5" ]] && proto="socks"
+      jq -cn \
+        --arg tag "$tag" \
+        --arg protocol "$proto" \
+        --arg address "$address" \
+        --argjson port "$port" \
+        --arg user "$user" \
+        --arg pass "$pass" \
+        --arg dialer "$dialer" '
+        {
+          outbounds: [
+            (
+              {
+                tag: $tag,
+                protocol: $protocol,
+                settings: (
+                  {address: $address, port: $port}
+                  + (if $user == "" then {} else {user: $user, pass: $pass, level: 0} end)
+                )
+              }
+              + (if $dialer == "" then {} else {streamSettings: {sockopt: {dialerProxy: $dialer}}} end)
+            )
+          ]
+        }
+      '
+      ;;
+
+    *)
+      err "不支持的分享链接协议：${scheme}://"
+      return 1
+      ;;
+  esac
+}
+
+import_share_link_outbound() {
+  need_xray || return 1
+  local uri default_tag tag dialer json
+  info "支持协议：vless://、vmess://、trojan://、ss://、hysteria2:// / hy2://、socks5://、http://"
+  uri="$(ask_required "粘贴节点分享链接")"
+  parse_share_link_to_outbound_json "$uri" "probe" >/dev/null || return 1
+
+  if (( SHARE_LINK_IMPORT_INSECURE )); then
+    warn "该分享链接开启了 allowInsecure/insecure（跳过 TLS 证书校验），存在中间人劫持风险。"
+    confirm "仍导入跳过 TLS 证书校验（allowInsecure=true）的出站？" || return 1
+  fi
+
+  default_tag="${SHARE_LINK_IMPORT_SCHEME}-import"
+  if [[ -n "$SHARE_LINK_IMPORT_REMARK" ]]; then
+    local candidate
+    candidate="$(sanitize_tag "$SHARE_LINK_IMPORT_REMARK")"
+    [[ -n "$candidate" && "$candidate" != "inbound" ]] && default_tag="$candidate"
+  fi
+
+  tag="$(ask_named_tag "出站" "$default_tag")"
+  dialer="$(ask_outbound_dialer_proxy "$tag")" || return 1
+  json="$(parse_share_link_to_outbound_json "$uri" "$tag" "$dialer")" || return 1
+  safe_write_outbound "$tag" "$json"
+}
+
 show_outbound_details() {
   list_outbounds
   local tag file
   tag="$(ask_required "输入要查看的出站 Tag")"
   file="$(find_outbound_file "$tag" || true)"
   [[ -n "$file" ]] || { err "未找到出站：$tag"; return; }
-  if confirm "显示完整敏感信息（密码、WireGuard 私钥等）？"; then
+  if confirm "显示完整敏感信息（密码、UUID、WireGuard 私钥等）？"; then
     warn "请勿把完整输出粘贴到公开位置。"
     jq --arg tag "$tag" '.outbounds[]? | select(.tag == $tag)' "$file"
   else
@@ -5833,8 +6850,8 @@ show_outbound_details() {
         if type == "object" then
           with_entries(
             if (.key | ascii_downcase) as $key |
-              ($key == "password" or $key == "pass" or $key == "secretkey" or
-               $key == "presharedkey" or $key == "privatekey")
+              ($key == "password" or $key == "pass" or $key == "auth" or $key == "id" or
+               $key == "secretkey" or $key == "presharedkey" or $key == "privatekey")
             then .value = "<redacted>" else . end
           )
         else . end
@@ -5897,8 +6914,13 @@ add_outbound_menu() {
     echo "3) HTTP Proxy（仅 TCP）"
     echo "4) WireGuard / WARP"
     echo "5) Shadowsocks"
-    echo "6) 自定义 Outbound JSON"
-    echo "7) 导入标准 WireGuard / WARP .conf"
+    echo "6) VLESS（REALITY / TLS，支持链式 dialerProxy）"
+    echo "7) VMess（支持链式 dialerProxy）"
+    echo "8) Trojan（支持链式 dialerProxy）"
+    echo "9) Hysteria2（支持链式 dialerProxy）"
+    echo "10) 从分享链接导入出站（vless/vmess/trojan/ss/hy2/socks5/http）"
+    echo "11) 导入标准 WireGuard / WARP .conf"
+    echo "12) 自定义 Outbound JSON"
     echo "0) 返回"
     local c
     read -r -p "请选择: " c || true
@@ -5908,8 +6930,13 @@ add_outbound_menu() {
       3) add_plain_proxy_outbound "http"; pause ;;
       4) add_wireguard_outbound; pause ;;
       5) add_shadowsocks_outbound; pause ;;
-      6) import_custom_outbound; pause ;;
-      7) import_wireguard_outbound; pause ;;
+      6) add_vless_outbound; pause ;;
+      7) add_vmess_outbound; pause ;;
+      8) add_trojan_outbound; pause ;;
+      9) add_hysteria2_outbound; pause ;;
+      10) import_share_link_outbound; pause ;;
+      11) import_wireguard_outbound; pause ;;
+      12) import_custom_outbound; pause ;;
       0) return ;;
     esac
   done
@@ -5922,8 +6949,9 @@ outbound_menu() {
     echo "1) 添加出站"
     echo "2) 查看出站列表"
     echo "3) 查看某出站配置"
-    echo "4) 删除出站"
-    echo "5) 测试完整 Xray 配置"
+    echo "4) 设置 / 清除链式代理（dialerProxy）"
+    echo "5) 删除出站"
+    echo "6) 测试完整 Xray 配置"
     echo "0) 返回"
     local c
     read -r -p "请选择: " c || true
@@ -5931,8 +6959,9 @@ outbound_menu() {
       1) add_outbound_menu ;;
       2) list_outbounds; pause ;;
       3) show_outbound_details; pause ;;
-      4) delete_outbound; pause ;;
-      5) test_config; pause ;;
+      4) configure_outbound_dialer_proxy; pause ;;
+      5) delete_outbound; pause ;;
+      6) test_config; pause ;;
       0) return ;;
     esac
   done
@@ -8220,6 +9249,23 @@ update_manager_script() {
   warn "当前仍是更新前的菜单进程；退出后重新运行 sudo xraym 即可载入新版。"
 }
 
+uninstall_manager_script() {
+  local launcher="${XRAY_MANAGER_LAUNCHER_PATH:-/usr/local/sbin/xraym}"
+  if [[ ! -x "$launcher" ]]; then
+    launcher="$(command -v xraym 2>/dev/null || true)"
+  fi
+  if [[ -z "$launcher" || ! -x "$launcher" ]]; then
+    err "未找到 Xray Manager Launcher，无法从菜单执行卸载。"
+    warn "请直接运行 sudo /usr/local/sbin/xraym --uninstall。"
+    return 1
+  fi
+
+  "$launcher" --uninstall || return 1
+  if [[ ! -e "$launcher" ]]; then
+    exit 0
+  fi
+}
+
 inbound_management_menu() {
   while true; do
     clear || true
@@ -8345,6 +9391,7 @@ main_menu() {
     echo "14) 完全离线安装 / 导入 Xray + GeoData"
     echo "15) 系统信息"
     echo "16) 更新 Xray Manager 脚本"
+    echo "17) 卸载 Xray / Xray Manager"
     echo "0) 退出"
     echo "=================================================="
 
@@ -8367,6 +9414,7 @@ main_menu() {
       14) with_manager_lock "离线导入" offline_import_menu || true; pause ;;
       15) system_info; pause ;;
       16) update_manager_script; pause ;;
+      17) uninstall_manager_script || true; pause ;;
       0) echo "Bye."; exit 0 ;;
       *) warn "无效选择。"; sleep 1 ;;
     esac
