@@ -5961,6 +5961,7 @@ ask_outbound_dialer_proxy() {
   done
 }
 
+# shellcheck disable=SC2120
 configure_outbound_dialer_proxy() {
   need_xray || return 1
   local tag="${1:-}" dialer="${2:-}" file current next outbound_obj

@@ -44,7 +44,7 @@ fi
 
 ai_routing="$(bash "$MAP" --ai "路由规则顺序")"
 must_contain "$ai_routing" 'area: routing'
-must_contain "$ai_routing" '6988,7478p'
+must_contain "$ai_routing" '6989,7479p'
 must_contain "$ai_routing" 'tests/smoke-configs.sh'
 must_contain "$ai_routing" 'skip: README.md'
 
