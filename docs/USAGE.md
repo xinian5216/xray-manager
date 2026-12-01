@@ -362,4 +362,21 @@ sudo xraym --uninstall                       # 交互选择模式（标准卸载
 sudo xraym --uninstall --purge               # 完全清理（需输入 UNINSTALL 确认）
 ```
 
-`--purge` 会停止并移除 `xray` 服务、二进制、GeoData、日志轮转、配置、证书、日志、备份、受管 BBR 配置（仅含 `# Managed by xray-manager`）及本脚本创建的带 `XrayManager:`/`xray-manager:` 注释的 UFW 规则，不会触碰 SSH 规则、用户自建防火墙规则、`/root/.acme.sh` 或系统软件包。
+`--purge` 会停止并移除 `xray` 服务、受管配额定时任务、二进制、GeoData、日志轮转、配置、证书、日志、备份、受管 BBR 配置（仅含 `# Managed by xray-manager`）及本脚本创建的带 `XrayManager:`/`xray-manager:` 注释的 UFW 规则，不会触碰 SSH 规则、用户自建防火墙规则、`/root/.acme.sh` 或系统软件包。
+
+## 17. 流量统计、配额到期与订阅导出
+
+- 选择主菜单 `18) 流量统计 / 用户配额与到期`（或入站用户管理中的 `5)`、`6)`）：启用仅监听 `127.0.0.1` 的 `05_stats_api.json`，设置用户流量配额和到期时间，执行 `--dry-run` 预演或立即停用超限/到期用户，并可安装 `systemd timer` / `cron` 自动定时巡检。
+- 选择主菜单 `19) 订阅导出（Base64 / sing-box / mihomo）`（或入站管理 `10)`）：批量生成并导出客户端订阅文本、sing-box JSON 或 Mihomo YAML（仅打印到终端或写入 `mode 600` 文件，不开启公网无认证 HTTP 端口）。
+
+## 18. 非交互命令行（CLI）
+
+```bash
+sudo xraym status [--json]
+sudo xraym inbound <list|show> [<tag>] [--json]
+sudo xraym user <list|add|remove|disable|enable|limit> ...
+sudo xraym stats [enable|disable|sync|enforce|schedule] ...
+sudo xraym link [<tag>] [--user <email|index>] [--host <host>] [--all] [--json]
+sudo xraym sub export --format <base64|sing-box|mihomo> [--host <host>] [--tag <tag>] [--output <file>]
+sudo xraym backup [create|list|prune] [--keep <N>] [--json]
+```

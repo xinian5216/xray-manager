@@ -440,8 +440,31 @@ sudo xraym --uninstall                       # 交互选择模式；非交互下
 sudo xraym --uninstall --purge               # 完全清理（需输入 UNINSTALL 确认，额外移除配置、证书、日志、备份与受管 UFW/BBR）
 ```
 
-- **保留安全边界**：所有模式均不会卸载系统软件包、`/root/.acme.sh`、SSH 规则或用户手动添加的 UFW 规则；`--purge` 仅清理带 `XrayManager:`/`xray-manager:` 注释的 UFW 规则及由本脚本创建的 BBR sysctl 文件。
+- **保留安全边界**：所有模式均不会卸载系统软件包、`/root/.acme.sh`、SSH 规则或用户手动添加的 UFW 规则；`--purge` 仅清理带 `XrayManager:`/`xray-manager:` 注释的 UFW 规则及由本脚本创建的 BBR sysctl 文件；`standard` 与 `--purge` 均会停止并移除受管配额定时任务（`xray-manager-quota.timer` / cron）。
 - 非交互脚本化调用可追加 `--yes`，高危路径会被安全保护直接拒绝。
+
+## 流量统计、配额到期与订阅导出
+
+主菜单 `18) 流量统计 / 用户配额与到期` 与 `19) 订阅导出（Base64 / sing-box / mihomo）`（同时也可通过非交互 CLI 调用）：
+
+- **本机 Stats API**：在 `conf.d/05_stats_api.json` 严格绑定 `127.0.0.1:<port>` 开启 Xray `StatsService`，通过高水位线差值累计写入 Root-only（`mode 600`）`/etc/xray-manager/user-limits.json`，避免 Xray 重启丢失统计。
+- **配额与到期**：支持按用户设置流量上限（如 `50G`）与到期时间（如 `+30d`、`2026-12-31`），支持 `--dry-run` 预演、自动批量停用违规用户、重新启用恢复原配置，以及安装 systemd timer / Alpine periodic / cron 定时巡检。
+- **订阅导出**：仅导出到终端或 `chmod 600` 本地文件（从不开启公网无认证订阅端口），支持通用 `base64`、完整 `sing-box` JSON 与 `mihomo` YAML。
+
+## 非交互命令行（CLI）
+
+支持脚本与机器人直接调用（支持 `--json` 纯净标准输出）：
+
+```bash
+sudo xraym status --json
+sudo xraym inbound list --json
+sudo xraym user add <tag> --email alice@xray.local --quota 50G --expire +30d --json
+sudo xraym stats enable --port 10085 --json
+sudo xraym stats enforce --dry-run --json
+sudo xraym link <tag> --host example.com --json
+sudo xraym sub export --format sing-box --host example.com --output /root/sub.json
+sudo xraym backup create --json
+```
 
 ## 维护与故障定位
 

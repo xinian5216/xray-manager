@@ -3,8 +3,8 @@
 set -Eeuo pipefail
 IFS=$'\n\t'
 
-PROJECT_VERSION="1.10.0"
-CORE_VERSION="1.10.0"
+PROJECT_VERSION="1.11.0"
+CORE_VERSION="1.11.0"
 REPOSITORY="xinian5216/xray-manager"
 REF="${XRAY_MANAGER_REF:-main}"
 API_BASE="https://api.github.com/repos/${REPOSITORY}/contents"
@@ -21,6 +21,8 @@ LOG_DIR="${XRAY_MANAGER_LOG_DIR:-/var/log/xray}"
 STATE_DIR="${XRAY_MANAGER_STATE_DIR:-/etc/xray-manager}"
 LOGROTATE_FILE="${XRAY_MANAGER_LOGROTATE_FILE:-/etc/logrotate.d/xray-manager}"
 CRON_LOGROTATE_FILE="${XRAY_MANAGER_CRON_LOGROTATE_FILE:-/etc/periodic/daily/xray-manager-logrotate}"
+QUOTA_CRON_FILE="${XRAY_MANAGER_QUOTA_CRON_FILE:-/etc/cron.d/xray-manager-quota}"
+QUOTA_ALPINE_CRON_FILE="${XRAY_MANAGER_QUOTA_ALPINE_CRON_FILE:-/etc/periodic/15min/xray-manager-quota}"
 BBR_SYSCTL_FILE="${XRAY_MANAGER_BBR_SYSCTL_FILE:-/etc/sysctl.d/99-xray-bbr.conf}"
 SYSTEMD_UNIT_DIR="${XRAY_MANAGER_SYSTEMD_UNIT_DIR:-/etc/systemd/system}"
 OPENRC_INIT_FILE="${XRAY_MANAGER_OPENRC_INIT_FILE:-/etc/init.d/xray}"
@@ -52,6 +54,13 @@ Usage:
   xraym --rollback          切换到已校验的本地上一版本
   xraym --uninstall [--manager-only | --purge] [--yes] [--dry-run]
                             卸载 Xray Manager 与（可选）Xray-core/数据
+  xraym status [--json]     查看系统与 Xray 运行状态
+  xraym inbound <list|show> [args...]
+  xraym user <list|add|remove|disable|enable|limit> [args...]
+  xraym stats [enable|disable|sync|enforce|schedule] [args...]
+  xraym link [<tag>] [--user <email|index>] [--host <host>] [--json]
+  xraym sub export --format <base64|sing-box|mihomo> [args...]
+  xraym backup [create|list|prune] [args...]
   xraym --version           查看项目与核心版本
   xraym --help              查看帮助
 
@@ -736,6 +745,7 @@ uninstall_stop_and_remove_service() {
   local unit_dropin_dir
   if [[ "${XRAY_MANAGER_UNINSTALL_SKIP_INIT:-0}" != "1" ]]; then
     if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+      run_priv systemctl disable --now xray-manager-quota.timer >/dev/null 2>&1 || true
       run_priv systemctl stop xray >/dev/null 2>&1 || true
       run_priv systemctl disable xray >/dev/null 2>&1 || true
     elif command -v rc-service >/dev/null 2>&1; then
@@ -751,6 +761,8 @@ uninstall_stop_and_remove_service() {
   run_priv rm -f \
     "$SYSTEMD_UNIT_DIR/xray.service" \
     "$SYSTEMD_UNIT_DIR/xray@.service" \
+    "$SYSTEMD_UNIT_DIR/xray-manager-quota.service" \
+    "$SYSTEMD_UNIT_DIR/xray-manager-quota.timer" \
     "$unit_dropin_dir/20-xray-manager-offline.conf" \
     "$OPENRC_INIT_FILE" \
     "$OPENRC_CONF_FILE"
@@ -834,7 +846,11 @@ uninstall_manager() {
     uninstall_safe_path_guard "$ASSET_DIR" || return 1
     uninstall_safe_path_guard "$LOGROTATE_FILE" || return 1
     uninstall_safe_path_guard "$CRON_LOGROTATE_FILE" || return 1
+    uninstall_safe_path_guard "$QUOTA_CRON_FILE" || return 1
+    uninstall_safe_path_guard "$QUOTA_ALPINE_CRON_FILE" || return 1
     uninstall_safe_path_guard "$SYSTEMD_UNIT_DIR/xray.service" || return 1
+    uninstall_safe_path_guard "$SYSTEMD_UNIT_DIR/xray-manager-quota.service" || return 1
+    uninstall_safe_path_guard "$SYSTEMD_UNIT_DIR/xray-manager-quota.timer" || return 1
     uninstall_safe_path_guard "$OPENRC_INIT_FILE" || return 1
     uninstall_safe_path_guard "$OPENRC_CONF_FILE" || return 1
   fi
@@ -911,7 +927,7 @@ uninstall_manager() {
   if [[ "$mode" == "standard" || "$mode" == "purge" ]]; then
     uninstall_stop_and_remove_service
     run_priv rm -f "$XRAY_BIN" "$ASSET_DIR/geoip.dat" "$ASSET_DIR/geosite.dat" \
-      "$LOGROTATE_FILE" "$CRON_LOGROTATE_FILE"
+      "$LOGROTATE_FILE" "$CRON_LOGROTATE_FILE" "$QUOTA_CRON_FILE" "$QUOTA_ALPINE_CRON_FILE"
     if [[ -d "$ASSET_DIR" ]]; then
       run_priv rmdir "$ASSET_DIR" 2>/dev/null || true
     fi

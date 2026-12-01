@@ -47,6 +47,8 @@ jobs:
           bash -n tests/ops-hardening.sh
           bash -n tests/chain-outbounds.sh
           bash -n tests/uninstall.sh
+          bash -n tests/stats-quota.sh
+          bash -n tests/sub-and-cli.sh
       - name: Verify project version
         run: |
           test "$(tr -d '[:space:]' < VERSION)" = "$(sed -n 's/^PROJECT_VERSION="\(.*\)"/\1/p' xray-manager.sh | head -n1)"
@@ -100,6 +102,8 @@ jobs:
           shellcheck -e SC2034 -S warning tests/ops-hardening.sh
           shellcheck -e SC2034 -S warning tests/chain-outbounds.sh
           shellcheck -S warning tests/uninstall.sh
+          shellcheck -e SC2034 -S warning tests/stats-quota.sh
+          shellcheck -e SC2034 -S warning tests/sub-and-cli.sh
       - name: Offline import test
         run: bash tests/offline-install.sh
       - name: Bootstrap dependency test
@@ -130,6 +134,10 @@ jobs:
         run: bash tests/chain-outbounds.sh
       - name: Uninstall workflow test
         run: bash tests/uninstall.sh
+      - name: Stats API, quota, and expiry test
+        run: bash tests/stats-quota.sh
+      - name: Subscription export and CLI test
+        run: bash tests/sub-and-cli.sh
       - name: Xray configuration smoke tests
         run: |
           XRAY_VERSION="$(tr -d '[:space:]' < XRAY_VERSION)"

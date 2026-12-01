@@ -78,8 +78,12 @@ setup_fixture() {
   printf 'backup\n' >"$case_dir/state/backups/xray-config-test.tar.gz"
   printf 'logrotate\n' >"$case_dir/logrotate/xray-manager"
   printf 'cron\n' >"$case_dir/periodic/xray-manager-logrotate"
+  printf '# cron\n' >"$case_dir/cron-quota"
+  printf '#!/bin/sh\n' >"$case_dir/periodic/xray-manager-quota"
   printf '[Unit]\n' >"$case_dir/systemd/xray.service"
   printf '[Unit]\n' >"$case_dir/systemd/xray@.service"
+  printf '[Unit]\n' >"$case_dir/systemd/xray-manager-quota.service"
+  printf '[Timer]\n' >"$case_dir/systemd/xray-manager-quota.timer"
   printf '[Service]\n' >"$case_dir/systemd/xray.service.d/20-xray-manager-offline.conf"
   printf '#!/sbin/openrc-run\n' >"$case_dir/init.d/xray"
   printf 'confdir\n' >"$case_dir/conf.d/xray"
@@ -111,6 +115,8 @@ run_uninstall_in() {
     XRAY_MANAGER_STATE_DIR="$case_dir/state" \
     XRAY_MANAGER_LOGROTATE_FILE="$case_dir/logrotate/xray-manager" \
     XRAY_MANAGER_CRON_LOGROTATE_FILE="$case_dir/periodic/xray-manager-logrotate" \
+    XRAY_MANAGER_QUOTA_CRON_FILE="$case_dir/cron-quota" \
+    XRAY_MANAGER_QUOTA_ALPINE_CRON_FILE="$case_dir/periodic/xray-manager-quota" \
     XRAY_MANAGER_BBR_SYSCTL_FILE="$case_dir/sysctl/99-xray-bbr.conf" \
     XRAY_MANAGER_SYSTEMD_UNIT_DIR="$case_dir/systemd" \
     XRAY_MANAGER_OPENRC_INIT_FILE="$case_dir/init.d/xray" \
@@ -156,15 +162,18 @@ run_uninstall_in "$C2" --manager-only --yes >/dev/null
 [[ -f "$C2/bin/xray" && -f "$C2/share/xray/geoip.dat" && -f "$C2/systemd/xray.service" ]]
 [[ -f "$C2/etc/xray/conf.d/00_base.json" && -f "$C2/state/backups/xray-config-test.tar.gz" ]]
 [[ -f "$C2/logrotate/xray-manager" && -f "$C2/sysctl/99-xray-bbr.conf" ]]
+[[ -f "$C2/systemd/xray-manager-quota.timer" && -f "$C2/cron-quota" && -f "$C2/periodic/xray-manager-quota" ]]
 [[ "$(wc -l <"$C2/ufw-rules" | tr -d '[:space:]')" == "4" ]]
 
-# 5. Standard --yes removes Manager + Xray + service + assets + logrotate, preserves configs/backups/BBR/UFW
+# 5. Standard --yes removes Manager + Xray + service + assets + logrotate + quota schedules, preserves configs/backups/BBR/UFW
 C3="$TEST_ROOT/case-standard"
 setup_fixture "$C3"
 run_uninstall_in "$C3" --yes >/dev/null
 [[ ! -e "$C3/sbin/xraym" && ! -e "$C3/lib" ]]
 [[ ! -e "$C3/bin/xray" && ! -e "$C3/share/xray" && ! -e "$C3/systemd/xray.service" && ! -e "$C3/init.d/xray" ]]
+[[ ! -e "$C3/systemd/xray-manager-quota.service" && ! -e "$C3/systemd/xray-manager-quota.timer" ]]
 [[ ! -e "$C3/logrotate/xray-manager" && ! -e "$C3/periodic/xray-manager-logrotate" ]]
+[[ ! -e "$C3/cron-quota" && ! -e "$C3/periodic/xray-manager-quota" ]]
 [[ -f "$C3/etc/xray/conf.d/00_base.json" && -f "$C3/log/xray/access.log" && -f "$C3/state/backups/xray-config-test.tar.gz" ]]
 [[ -f "$C3/sysctl/99-xray-bbr.conf" ]]
 [[ "$(wc -l <"$C3/ufw-rules" | tr -d '[:space:]')" == "4" ]]

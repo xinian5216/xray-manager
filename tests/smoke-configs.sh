@@ -487,6 +487,57 @@ test_chain_outbounds_and_share_link_roundtrip() {
   assert_config
 }
 
+test_stats_api_and_empty_users() {
+  reset_case stats-api-empty-users
+  enable_stats_api 18085 >/dev/null
+  jq -e '.api.listen == "127.0.0.1:18085"' "$CONF_DIR/05_stats_api.json" >/dev/null
+  assert_config
+
+  XRAY_MANAGER_SKIP_TARGET_PROBE=1 \
+    add_vless <<< $'sa-vless\n13443\n\n11111111-1111-4111-8111-111111111111\n\n\nexample.com\n\n\n\ny' >/dev/null
+  add_vmess <<< $'sa-vmess\n13444\n\n\n4\n/saws\nsa.example.com\n2\ny' >/dev/null
+
+  mkdir -p "$TEST_ROOT/sa-cert"
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+    -subj /CN=sa.example.com \
+    -keyout "$TEST_ROOT/sa-cert/key.pem" \
+    -out "$TEST_ROOT/sa-cert/fullchain.pem" >/dev/null 2>&1
+  tls_certificate_wizard() {
+    TLS_DOMAIN="sa.example.com"
+    MANAGED_CERT="$TEST_ROOT/sa-cert/fullchain.pem"
+    MANAGED_KEY="$TEST_ROOT/sa-cert/key.pem"
+  }
+  add_trojan <<< $'sa-trojan\n13445\n\n\n\n\n\n\n' >/dev/null
+  add_hysteria2 <<< $'sa-hy2\n13447\n\n\n\n\n\n\n' >/dev/null
+  assert_config
+
+  # Start real Xray-core briefly to verify live StatsService statsquery endpoint
+  local xray_pid="" ready=0 attempt=0 raw_stats=""
+  XRAY_LOCATION_ASSET="$ASSET_DIR" "$XRAY_BIN" run -confdir "$CONF_DIR" >/dev/null 2>&1 &
+  xray_pid=$!
+  while (( attempt < 50 )); do
+    if raw_stats="$(stats_query_raw_json 2>/dev/null)" && [[ -n "$raw_stats" ]] && jq -e . >/dev/null 2>&1 <<<"$raw_stats"; then
+      ready=1
+      break
+    fi
+    attempt=$((attempt + 1))
+    sleep 0.1
+  done
+  kill "$xray_pid" 2>/dev/null || true
+  wait "$xray_pid" 2>/dev/null || true
+  (( ready == 1 )) || {
+    echo "Real Xray StatsService failed to answer statsquery on 127.0.0.1:18085" >&2
+    return 1
+  }
+
+  # Disabling the sole user leaves users:[] cleanly accepted by Xray-core v26
+  disable_inbound_user_by_label "sa-vless" "sa-vless@xray.local" "quota" >/dev/null
+  disable_inbound_user_by_label "sa-vmess" "sa-vmess@xray.local" "quota" >/dev/null
+  disable_inbound_user_by_label "sa-trojan" "sa-trojan@xray.local" "expired" >/dev/null
+  disable_inbound_user_by_label "sa-hy2" "sa-hy2@xray.local" "expired" >/dev/null
+  assert_config
+}
+
 test_retry_inputs
 test_shadowsocks_secret_generation
 test_reality_target_risk_detection
@@ -507,5 +558,6 @@ test_wireguard
 test_outbounds_routing_and_forwarding
 test_routing_conflict_guard
 test_chain_outbounds_and_share_link_roundtrip
+test_stats_api_and_empty_users
 
 echo "All Xray configuration smoke tests passed."

@@ -14,7 +14,7 @@ set -Eeuo pipefail
 IFS=$'\n\t'
 umask 027
 
-SCRIPT_VERSION="1.10.0"
+SCRIPT_VERSION="1.11.0"
 XRAY_BIN="/usr/local/bin/xray"
 XRAY_ROOT="/usr/local/etc/xray"
 CONF_DIR="${XRAY_ROOT}/conf.d"
@@ -4706,6 +4706,8 @@ inbound_user_management_menu() {
     echo "2) 添加用户"
     echo "3) 编辑用户"
     echo "4) 删除用户"
+    echo "5) 设置用户流量配额 / 到期时间"
+    echo "6) 禁用 / 重新启用用户"
     echo "0) 返回"
     local c
     read -r -p "请选择: " c || true
@@ -4714,6 +4716,8 @@ inbound_user_management_menu() {
       2) add_inbound_user "$selected_tag"; pause ;;
       3) edit_inbound_user "$selected_tag"; pause ;;
       4) delete_inbound_user "$selected_tag"; pause ;;
+      5) interactive_set_user_limit "$selected_tag" || true; pause ;;
+      6) interactive_toggle_user_disabled "$selected_tag" || true; pause ;;
       0) return ;;
     esac
   done
@@ -9200,6 +9204,2511 @@ certificate_menu() {
   done
 }
 
+# ==================== Stats API / Quota / Expiry ====================
+
+stats_api_file() {
+  printf '%s' "${XRAY_MANAGER_STATS_API_FILE:-${CONF_DIR}/05_stats_api.json}"
+}
+
+user_limits_file() {
+  printf '%s' "${XRAY_MANAGER_USER_LIMITS_FILE:-${STATE_DIR}/user-limits.json}"
+}
+
+quota_systemd_service_file() {
+  printf '%s' "${XRAY_MANAGER_QUOTA_SYSTEMD_SERVICE:-/etc/systemd/system/xray-manager-quota.service}"
+}
+
+quota_systemd_timer_file() {
+  printf '%s' "${XRAY_MANAGER_QUOTA_SYSTEMD_TIMER:-/etc/systemd/system/xray-manager-quota.timer}"
+}
+
+quota_cron_file() {
+  printf '%s' "${XRAY_MANAGER_QUOTA_CRON_FILE:-/etc/cron.d/xray-manager-quota}"
+}
+
+quota_alpine_cron_file() {
+  printf '%s' "${XRAY_MANAGER_QUOTA_ALPINE_CRON_FILE:-/etc/periodic/15min/xray-manager-quota}"
+}
+
+stats_api_conflict_files() {
+  local api_file f
+  api_file="$(stats_api_file)"
+  shopt -s nullglob
+  for f in "$CONF_DIR"/*.json; do
+    [[ "$f" == "$api_file" ]] && continue
+    if jq -e 'has("api") or has("stats") or has("policy")' "$f" >/dev/null 2>&1; then
+      printf '%s\n' "$f"
+    fi
+  done
+  shopt -u nullglob
+}
+
+stats_api_ready() {
+  local conflicts
+  conflicts="$(stats_api_conflict_files)"
+  if [[ -n "$conflicts" ]]; then
+    err "检测到其他配置文件已经定义 api/stats/policy，自动管理可能冲突："
+    printf '%s\n' "$conflicts" >&2
+    warn "请先手动合并/移除旧配置；本脚本不会擅自覆盖。"
+    return 1
+  fi
+}
+
+stats_api_enabled() {
+  local api_file listen
+  api_file="$(stats_api_file)"
+  [[ -f "$api_file" ]] || return 1
+  listen="$(jq -r '.api.listen // empty' "$api_file" 2>/dev/null || true)"
+  [[ "$listen" =~ ^127\.0\.0\.1:[0-9]+$ ]]
+}
+
+stats_api_listen_addr() {
+  local api_file
+  api_file="$(stats_api_file)"
+  [[ -f "$api_file" ]] || return 0
+  jq -r '.api.listen // empty' "$api_file" 2>/dev/null || true
+}
+
+enable_stats_api() {
+  local port="${1:-}" api_file json
+  need_xray || return 1
+  stats_api_ready || return 1
+
+  if [[ -z "$port" ]]; then
+    if [[ -t 0 ]]; then
+      port="$(ask_port "Stats API 本机监听端口（仅绑定 127.0.0.1）" "10085")"
+    else
+      read -r port || true
+      port="${port:-10085}"
+    fi
+  fi
+  if [[ ! "$port" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
+    err "Stats API 端口必须是 1-65535 的整数：$port"
+    return 1
+  fi
+
+  api_file="$(stats_api_file)"
+  json="$(jq -cn --arg listen "127.0.0.1:${port}" '
+    {
+      stats: {},
+      api: {
+        tag: "api",
+        listen: $listen,
+        services: ["StatsService"]
+      },
+      policy: {
+        levels: {
+          "0": {
+            statsUserUplink: true,
+            statsUserDownlink: true
+          }
+        },
+        system: {
+          statsInboundUplink: true,
+          statsInboundDownlink: true,
+          statsOutboundUplink: true,
+          statsOutboundDownlink: true
+        }
+      }
+    }
+  ')"
+  safe_write_config_file "$(basename "$api_file")" "$json" "已启用本机 Stats API：127.0.0.1:${port}"
+}
+
+disable_stats_api() {
+  local api_file
+  api_file="$(stats_api_file)"
+  if [[ ! -f "$api_file" ]]; then
+    info "Stats API 尚未启用。"
+    return 0
+  fi
+  safe_remove_config_file "$api_file" "已关闭 Stats API"
+}
+
+stats_query_raw_json() {
+  local listen raw
+  stats_api_enabled || {
+    err "Stats API 未启用（缺少受管 127.0.0.1 API 配置）。"
+    return 1
+  }
+  xray_exists || {
+    err "未找到 Xray 二进制：$XRAY_BIN"
+    return 1
+  }
+  listen="$(stats_api_listen_addr)"
+  raw="$("$XRAY_BIN" api statsquery --server="$listen" 2>/dev/null || true)"
+  if [[ -z "$raw" ]]; then
+    printf '{}'
+    return 0
+  fi
+  jq -e . >/dev/null 2>&1 <<<"$raw" || {
+    err "无法解析 xray api statsquery 输出。"
+    return 1
+  }
+  printf '%s' "$raw"
+}
+
+stats_parse_summary_json() {
+  local raw="${1:-}"
+  [[ -n "$raw" ]] || raw='{}'
+  jq -c '
+    reduce (.stat // [])[] as $item (
+      {users:{}, inbounds:{}, outbounds:{}};
+      ($item.name // "" | split(">>>")) as $parts |
+      (($item.value // 0) | tonumber? // 0) as $val |
+      if ($parts | length) >= 4 and $parts[2] == "traffic" and ($parts[3] == "uplink" or $parts[3] == "downlink") then
+        (if $parts[0] == "user" then "users"
+         elif $parts[0] == "inbound" then "inbounds"
+         elif $parts[0] == "outbound" then "outbounds"
+         else "" end) as $bucket |
+        if $bucket != "" and $parts[1] != "" then
+          .[$bucket][$parts[1]] = (
+            (.[$bucket][$parts[1]] // {uplink:0, downlink:0, total:0})
+            | .[$parts[3]] = $val
+            | .total = (.uplink + .downlink)
+          )
+        else . end
+      else . end
+    )
+  ' <<<"$raw"
+}
+
+parse_size_to_bytes() {
+  local spec="$1" trimmed lower num unit mult result
+  trimmed="$(printf '%s' "$spec" | tr -d '[:space:]')"
+  [[ -n "$trimmed" ]] || { err "流量配额不能为空。"; return 1; }
+  lower="${trimmed,,}"
+  case "$lower" in
+    0|none|unlimited|不限)
+      printf '0'
+      return 0
+      ;;
+  esac
+  if [[ "$trimmed" =~ ^([0-9]+([.][0-9]+)?)([bBkKmMgGtT]|[kKmMgGtT][bB]|[kKmMgGtT][iI][bB])?$ ]]; then
+    num="${BASH_REMATCH[1]}"
+    unit="${BASH_REMATCH[3]:-b}"
+    case "${unit,,}" in
+      b) mult=1 ;;
+      k|kb|kib) mult=1024 ;;
+      m|mb|mib) mult=1048576 ;;
+      g|gb|gib) mult=1073741824 ;;
+      t|tb|tib) mult=1099511627776 ;;
+      *) err "未知流量单位：$unit"; return 1 ;;
+    esac
+    result="$(awk -v n="$num" -v m="$mult" 'BEGIN { printf "%.0f", n * m }')"
+    [[ "$result" =~ ^[0-9]+$ ]] || { err "无法计算流量字节数：$spec"; return 1; }
+    printf '%s' "$result"
+    return 0
+  fi
+  err "无效流量配额：$spec（示例：500M、10G、1.5T 或 0/none）"
+  return 1
+}
+
+format_bytes() {
+  local bytes="${1:-0}"
+  [[ "$bytes" =~ ^[0-9]+$ ]] || bytes=0
+  awk -v b="$bytes" 'BEGIN {
+    if (b < 1024) printf "%d B", b;
+    else if (b < 1048576) printf "%.2f KiB", b / 1024;
+    else if (b < 1073741824) printf "%.2f MiB", b / 1048576;
+    else if (b < 1099511627776) printf "%.2f GiB", b / 1073741824;
+    else printf "%.2f TiB", b / 1099511627776;
+  }'
+}
+
+utc_epoch_to_iso() {
+  local epoch="$1"
+  [[ "$epoch" =~ ^[0-9]+$ ]] || return 1
+  date -u -d "@$epoch" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null ||
+    date -u -D %s -d "$epoch" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null
+}
+
+parse_expiry_to_iso() {
+  local spec="$1" trimmed lower days now_epoch target_epoch check_date
+  trimmed="$(printf '%s' "$spec" | tr -d '[:space:]')"
+  lower="${trimmed,,}"
+  case "$lower" in
+    ""|none|never|0|unlimited|永久)
+      printf ''
+      return 0
+      ;;
+  esac
+  if [[ "$trimmed" =~ ^\+([1-9][0-9]*)[dD]$ ]]; then
+    days="${BASH_REMATCH[1]}"
+    now_epoch="$(date -u +%s)"
+    target_epoch=$(( now_epoch + days * 86400 ))
+    utc_epoch_to_iso "$target_epoch" || {
+      err "无法计算到期时间：+$days 天"
+      return 1
+    }
+    return 0
+  fi
+  if [[ "$trimmed" =~ ^([0-9]{4})-([0-9]{2})-([0-9]{2})$ ]]; then
+    check_date="$(
+      date -u -d "${trimmed}T23:59:59Z" +%Y-%m-%d 2>/dev/null ||
+        date -u -D '%Y-%m-%dT%H:%M:%SZ' -d "${trimmed}T23:59:59Z" +%Y-%m-%d 2>/dev/null ||
+        true
+    )"
+    [[ "$check_date" == "$trimmed" ]] || {
+      err "无效日期：$spec"
+      return 1
+    }
+    printf '%sT23:59:59Z' "$trimmed"
+    return 0
+  fi
+  if [[ "$trimmed" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
+    check_date="$(
+      date -u -d "$trimmed" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null ||
+        date -u -D '%Y-%m-%dT%H:%M:%SZ' -d "$trimmed" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null ||
+        true
+    )"
+    [[ "$check_date" == "$trimmed" ]] || {
+      err "无效 UTC 时间：$spec"
+      return 1
+    }
+    printf '%s' "$trimmed"
+    return 0
+  fi
+  err "无效到期时间格式：$spec（支持 +30d、YYYY-MM-DD、YYYY-MM-DDTHH:MM:SSZ 或 none）"
+  return 1
+}
+
+user_limits_read_json() {
+  local limits_file
+  limits_file="$(user_limits_file)"
+  if [[ -f "$limits_file" ]]; then
+    jq -e . "$limits_file" >/dev/null 2>&1 || {
+      err "配额状态文件 JSON 已损坏：$limits_file"
+      return 1
+    }
+    cat "$limits_file"
+  else
+    jq -cn '{version:1, updatedAt:null, users:{}}'
+  fi
+}
+
+user_limits_write_json() {
+  local json="$1" limits_file tmp
+  jq -e . >/dev/null <<<"$json" || {
+    err "拒绝写入无效的 user-limits JSON。"
+    return 1
+  }
+  limits_file="$(user_limits_file)"
+  mkdir -p "$(dirname "$limits_file")"
+  chmod 700 "$(dirname "$limits_file")" 2>/dev/null || true
+  tmp="$(mktemp "$(dirname "$limits_file")/.user-limits.XXXXXX")"
+  jq . <<<"$json" >"$tmp"
+  chmod 600 "$tmp"
+  chown root:root "$tmp" 2>/dev/null || true
+  mv "$tmp" "$limits_file"
+}
+
+user_limit_key() {
+  printf '%s::%s' "$1" "$2"
+}
+
+find_active_inbound_user_json() {
+  local file="$1" label="$2"
+  jq -ec --arg label "$label" '
+    (.inbounds[0].settings.users // [])[]?
+    | select((.email // .user // "") == $label)
+  ' "$file" 2>/dev/null | head -n 1
+}
+
+user_record_exists() {
+  local tag="$1" label="$2" file key limits
+  file="$(find_inbound_file "$tag" || true)"
+  [[ -n "$file" ]] || return 1
+  if find_active_inbound_user_json "$file" "$label" >/dev/null 2>&1; then
+    return 0
+  fi
+  limits="$(user_limits_read_json)" || return 1
+  key="$(user_limit_key "$tag" "$label")"
+  jq -e --arg key "$key" '.users[$key].disabled == true' <<<"$limits" >/dev/null 2>&1
+}
+
+set_user_limit() {
+  local tag="$1" label="$2" quota_spec="${3:--}" expire_spec="${4:--}"
+  local file protocol key limits now_iso quota_set=0 quota_val=0 expire_set=0 expire_val="" next
+
+  file="$(find_inbound_file "$tag" || true)"
+  [[ -n "$file" ]] || { err "未找到入站 Tag：$tag"; return 1; }
+  [[ "$file" == "$CONF_DIR/"10_inbound_*.json ]] || {
+    err "外部/迁移入站不支持用户配额管理：$tag"
+    return 1
+  }
+  protocol="$(jq -r '.inbounds[0].protocol // empty' "$file")"
+  case "$protocol" in
+    vless|vmess|trojan|shadowsocks|hysteria|socks|http) ;;
+    *)
+      err "$protocol 入站不支持基于用户的流量配额/到期管理。"
+      return 1
+      ;;
+  esac
+  user_record_exists "$tag" "$label" || {
+    err "未在入站 $tag 找到用户：$label"
+    return 1
+  }
+
+  if [[ "$quota_spec" != "-" ]]; then
+    quota_val="$(parse_size_to_bytes "$quota_spec")" || return 1
+    quota_set=1
+  fi
+  if [[ "$expire_spec" != "-" ]]; then
+    expire_val="$(parse_expiry_to_iso "$expire_spec")" || return 1
+    expire_set=1
+  fi
+
+  limits="$(user_limits_read_json)" || return 1
+  key="$(user_limit_key "$tag" "$label")"
+  now_iso="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  next="$(jq -c \
+    --arg key "$key" \
+    --arg tag "$tag" \
+    --arg email "$label" \
+    --arg now "$now_iso" \
+    --argjson qset "$quota_set" \
+    --argjson qval "$quota_val" \
+    --argjson eset "$expire_set" \
+    --arg eval "$expire_val" '
+    .version = 1 |
+    .updatedAt = $now |
+    .users[$key] = (
+      ({
+        tag: $tag,
+        email: $email,
+        quotaBytes: 0,
+        expiresAt: "",
+        usedUplink: 0,
+        usedDownlink: 0,
+        lastSeenUplink: 0,
+        lastSeenDownlink: 0,
+        disabled: false,
+        disabledReason: "",
+        disabledAt: "",
+        disabledUser: null
+      } + (.users[$key] // {}))
+      | (if $qset == 1 then .quotaBytes = $qval else . end)
+      | (if $eset == 1 then .expiresAt = $eval else . end)
+    )
+  ' <<<"$limits")"
+  user_limits_write_json "$next" || return 1
+  ok "已更新用户 $tag/$label 配额与到期策略。"
+}
+
+reset_user_traffic() {
+  local tag="$1" label="$2"
+  local file key limits now_iso live_up=0 live_down=0 raw summary next
+
+  file="$(find_inbound_file "$tag" || true)"
+  [[ -n "$file" ]] || { err "未找到入站 Tag：$tag"; return 1; }
+  user_record_exists "$tag" "$label" || {
+    err "未在入站 $tag 找到用户：$label"
+    return 1
+  }
+
+  if stats_api_enabled; then
+    raw="$(stats_query_raw_json || true)"
+    if [[ -n "$raw" ]]; then
+      summary="$(stats_parse_summary_json "$raw")"
+      live_up="$(jq -r --arg email "$label" '.users[$email].uplink // 0' <<<"$summary")"
+      live_down="$(jq -r --arg email "$label" '.users[$email].downlink // 0' <<<"$summary")"
+    fi
+  fi
+
+  limits="$(user_limits_read_json)" || return 1
+  key="$(user_limit_key "$tag" "$label")"
+  now_iso="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  next="$(jq -c \
+    --arg key "$key" \
+    --arg tag "$tag" \
+    --arg email "$label" \
+    --arg now "$now_iso" \
+    --argjson lu "$live_up" \
+    --argjson ld "$live_down" '
+    .version = 1 |
+    .updatedAt = $now |
+    .users[$key] = (
+      ({
+        tag: $tag,
+        email: $email,
+        quotaBytes: 0,
+        expiresAt: "",
+        usedUplink: 0,
+        usedDownlink: 0,
+        lastSeenUplink: 0,
+        lastSeenDownlink: 0,
+        disabled: false,
+        disabledReason: "",
+        disabledAt: "",
+        disabledUser: null
+      } + (.users[$key] // {}))
+      | .usedUplink = 0
+      | .usedDownlink = 0
+      | .lastSeenUplink = $lu
+      | .lastSeenDownlink = $ld
+    )
+  ' <<<"$limits")"
+  user_limits_write_json "$next" || return 1
+  ok "已重置用户 $tag/$label 的累计流量。"
+}
+
+sync_traffic_stats() {
+  local raw summary limits now_iso active_pairs next
+  raw="$(stats_query_raw_json)" || return 1
+  summary="$(stats_parse_summary_json "$raw")" || return 1
+  limits="$(user_limits_read_json)" || return 1
+  now_iso="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+  active_pairs="$(
+    shopt -s nullglob
+    for f in "$CONF_DIR"/10_inbound_*.json; do
+      jq -c '
+        .inbounds[0] as $in |
+        ($in.tag // empty) as $tag |
+        ($in.settings.users // [])[]? |
+        (.email // .user // "") as $email |
+        select($tag != "" and $email != "") |
+        {key: ($tag + "::" + $email), tag: $tag, email: $email}
+      ' "$f" 2>/dev/null || true
+    done | jq -cs .
+  )"
+
+  next="$(jq -c \
+    --argjson summary "$summary" \
+    --argjson active "$active_pairs" \
+    --arg now "$now_iso" '
+    ($active | reduce .[] as $a (
+      .;
+      .
+    )) as $active_list |
+    .version = 1 |
+    .updatedAt = $now |
+    .users = (
+      (.users // {}) as $existing |
+      (
+        reduce $active_list[] as $a (
+          $existing;
+          if has($a.key) then .
+          elif ($summary.users | has($a.email)) then
+            .[$a.key] = {
+              tag: $a.tag,
+              email: $a.email,
+              quotaBytes: 0,
+              expiresAt: "",
+              usedUplink: 0,
+              usedDownlink: 0,
+              lastSeenUplink: 0,
+              lastSeenDownlink: 0,
+              disabled: false,
+              disabledReason: "",
+              disabledAt: "",
+              disabledUser: null
+            }
+          else . end
+        )
+      )
+      | with_entries(
+          .value as $rec |
+          ($summary.users[$rec.email] // null) as $live |
+          if $live == null then .
+          else
+            ($live.uplink // 0) as $lu |
+            ($live.downlink // 0) as $ld |
+            ($rec.lastSeenUplink // 0) as $pu |
+            ($rec.lastSeenDownlink // 0) as $pd |
+            (if $lu >= $pu then $lu - $pu else $lu end) as $du |
+            (if $ld >= $pd then $ld - $pd else $ld end) as $dd |
+            .value = ($rec + {
+              usedUplink: (($rec.usedUplink // 0) + $du),
+              usedDownlink: (($rec.usedDownlink // 0) + $dd),
+              lastSeenUplink: $lu,
+              lastSeenDownlink: $ld
+            })
+          end
+        )
+    )
+  ' <<<"$limits")"
+  user_limits_write_json "$next" || return 1
+}
+
+disable_inbound_users_batch() {
+  local tag="$1" pairs_tsv="$2"
+  local file protocol next_json labels_json limits now_iso updates_json next_limits
+  local label reason user_obj
+
+  file="$(find_inbound_file "$tag" || true)"
+  [[ -n "$file" ]] || { err "未找到入站 Tag：$tag"; return 1; }
+  [[ "$file" == "$CONF_DIR/"10_inbound_*.json ]] || {
+    err "外部/迁移入站不支持自动停用用户：$tag"
+    return 1
+  }
+  protocol="$(jq -r '.inbounds[0].protocol // empty' "$file")"
+  case "$protocol" in
+    vless|vmess|trojan|shadowsocks|hysteria|socks|http) ;;
+    *) err "$protocol 不支持停用用户。"; return 1 ;;
+  esac
+
+  labels_json='[]'
+  updates_json='[]'
+  now_iso="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  while IFS=$'\t' read -r label reason; do
+    [[ -n "$label" ]] || continue
+    user_obj="$(find_active_inbound_user_json "$file" "$label" || true)"
+    [[ -n "$user_obj" ]] || {
+      err "入站 $tag 中不存在启用用户：$label"
+      return 1
+    }
+    labels_json="$(jq -c --arg l "$label" '. + [$l]' <<<"$labels_json")"
+    updates_json="$(jq -c \
+      --arg key "$(user_limit_key "$tag" "$label")" \
+      --arg tag "$tag" \
+      --arg email "$label" \
+      --arg reason "${reason:-manual}" \
+      --arg now "$now_iso" \
+      --argjson user "$user_obj" '
+      . + [{key:$key, tag:$tag, email:$email, reason:$reason, now:$now, user:$user}]
+    ' <<<"$updates_json")"
+  done <<<"$pairs_tsv"
+
+  [[ "$(jq -r 'length' <<<"$labels_json")" -gt 0 ]] || return 0
+
+  next_json="$(jq -c --argjson labels "$labels_json" '
+    .inbounds[0].settings.users = [
+      (.inbounds[0].settings.users // [])[]
+      | select(((.email // .user // "") as $l | ($labels | index($l)) | not))
+    ]
+  ' "$file")"
+
+  safe_write_config_file "$(basename "$file")" "$next_json" "已停用入站 $tag 的用户" || return 1
+
+  limits="$(user_limits_read_json)" || return 1
+  next_limits="$(jq -c --arg now "$now_iso" --argjson updates "$updates_json" '
+    .version = 1 |
+    .updatedAt = $now |
+    reduce $updates[] as $u (
+      .;
+      .users[$u.key] = (
+        ({
+          tag: $u.tag,
+          email: $u.email,
+          quotaBytes: 0,
+          expiresAt: "",
+          usedUplink: 0,
+          usedDownlink: 0,
+          lastSeenUplink: 0,
+          lastSeenDownlink: 0,
+          disabled: false,
+          disabledReason: "",
+          disabledAt: "",
+          disabledUser: null
+        } + (.users[$u.key] // {}))
+        | .disabled = true
+        | .disabledReason = $u.reason
+        | .disabledAt = $u.now
+        | .disabledUser = $u.user
+      )
+    )
+  ' <<<"$limits")"
+  user_limits_write_json "$next_limits"
+}
+
+disable_inbound_user_by_label() {
+  local tag="$1" label="$2" reason="${3:-manual}"
+  local limits key
+  limits="$(user_limits_read_json)" || return 1
+  key="$(user_limit_key "$tag" "$label")"
+  if jq -e --arg key "$key" '.users[$key].disabled == true' <<<"$limits" >/dev/null 2>&1; then
+    info "用户 $tag/$label 已经处于禁用状态。"
+    return 0
+  fi
+  disable_inbound_users_batch "$tag" "${label}"$'\t'"${reason}"
+}
+
+enable_inbound_user_by_label() {
+  local tag="$1" label="$2" reset_usage="${3:-0}" expire_spec="${4:-}"
+  local file limits key user_obj next_json now_iso expire_set=0 expire_val=""
+  local live_up=0 live_down=0 raw summary next_limits
+
+  file="$(find_inbound_file "$tag" || true)"
+  [[ -n "$file" ]] || { err "未找到入站 Tag：$tag"; return 1; }
+  limits="$(user_limits_read_json)" || return 1
+  key="$(user_limit_key "$tag" "$label")"
+
+  if ! jq -e --arg key "$key" '.users[$key].disabled == true and .users[$key].disabledUser != null' <<<"$limits" >/dev/null 2>&1; then
+    err "未找到可恢复的已禁用用户记录：$tag/$label"
+    return 1
+  fi
+  if find_active_inbound_user_json "$file" "$label" >/dev/null 2>&1; then
+    err "入站 $tag 中已存在同名启用用户：$label"
+    return 1
+  fi
+
+  if [[ -n "$expire_spec" && "$expire_spec" != "-" ]]; then
+    expire_val="$(parse_expiry_to_iso "$expire_spec")" || return 1
+    expire_set=1
+  fi
+
+  user_obj="$(jq -c --arg key "$key" '.users[$key].disabledUser' <<<"$limits")"
+  next_json="$(jq -c --argjson user "$user_obj" '
+    .inbounds[0].settings.users = ((.inbounds[0].settings.users // []) + [$user])
+  ' "$file")"
+  safe_write_config_file "$(basename "$file")" "$next_json" "已重新启用入站 $tag 用户：$label" || return 1
+
+  if [[ "$reset_usage" == "1" ]] && stats_api_enabled; then
+    raw="$(stats_query_raw_json || true)"
+    if [[ -n "$raw" ]]; then
+      summary="$(stats_parse_summary_json "$raw")"
+      live_up="$(jq -r --arg email "$label" '.users[$email].uplink // 0' <<<"$summary")"
+      live_down="$(jq -r --arg email "$label" '.users[$email].downlink // 0' <<<"$summary")"
+    fi
+  fi
+
+  now_iso="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  next_limits="$(jq -c \
+    --arg key "$key" \
+    --arg now "$now_iso" \
+    --argjson reset "$reset_usage" \
+    --argjson lu "$live_up" \
+    --argjson ld "$live_down" \
+    --argjson eset "$expire_set" \
+    --arg eval "$expire_val" '
+    .version = 1 |
+    .updatedAt = $now |
+    .users[$key] = (
+      .users[$key]
+      | .disabled = false
+      | .disabledReason = ""
+      | .disabledAt = ""
+      | .disabledUser = null
+      | (if $reset == 1 then .usedUplink = 0 | .usedDownlink = 0 | .lastSeenUplink = $lu | .lastSeenDownlink = $ld else . end)
+      | (if $eset == 1 then .expiresAt = $eval else . end)
+    )
+  ' <<<"$limits")"
+  user_limits_write_json "$next_limits"
+}
+
+ENFORCE_RESULT_JSON='{"dryRun":false,"checked":0,"disabledCount":0,"disabled":[]}'
+
+enforce_user_limits() {
+  local dry_run="${1:-0}"
+  local limits now_iso violations_json checked=0 disabled_count=0 disabled_list='[]'
+  local tag pairs_tsv label reason file
+
+  if stats_api_enabled; then
+    if ! sync_traffic_stats; then
+      warn "Stats API 同步失败，本次仅检查已记录用量与到期时间。"
+    fi
+  fi
+
+  limits="$(user_limits_read_json)" || return 1
+  now_iso="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  checked="$(jq -r '(.users // {}) | length' <<<"$limits")"
+
+  violations_json="$(jq -c --arg now "$now_iso" '
+    [
+      (.users // {}) | to_entries[]
+      | .value as $u
+      | select(($u.disabled // false) == false)
+      | (($u.usedUplink // 0) + ($u.usedDownlink // 0)) as $used
+      | (if (($u.expiresAt // "") != "" and ($u.expiresAt <= $now)) then "expired"
+         elif (($u.quotaBytes // 0) > 0 and $used >= ($u.quotaBytes // 0)) then "quota"
+         else "" end) as $reason
+      | select($reason != "")
+      | {tag:$u.tag, email:$u.email, reason:$reason, usedBytes:$used, quotaBytes:($u.quotaBytes // 0), expiresAt:($u.expiresAt // "")}
+    ]
+  ' <<<"$limits")"
+
+  while IFS= read -r tag; do
+    [[ -n "$tag" ]] || continue
+    file="$(find_inbound_file "$tag" || true)"
+    [[ -n "$file" ]] || {
+      warn "入站 $tag 不存在，跳过配额检查。"
+      continue
+    }
+    pairs_tsv=""
+    while IFS=$'\t' read -r label reason; do
+      [[ -n "$label" ]] || continue
+      if find_active_inbound_user_json "$file" "$label" >/dev/null 2>&1; then
+        pairs_tsv+="${label}"$'\t'"${reason}"$'\n'
+        disabled_list="$(jq -c --arg tag "$tag" --arg email "$label" --arg reason "$reason" \
+          '. + [{tag:$tag, email:$email, reason:$reason}]' <<<"$disabled_list")"
+      fi
+    done < <(jq -r --arg tag "$tag" '.[] | select(.tag == $tag) | [.email, .reason] | @tsv' <<<"$violations_json")
+
+    [[ -n "$pairs_tsv" ]] || continue
+    if (( dry_run == 1 )); then
+      info "[dry-run] 将停用入站 $tag 超限/到期用户：$(printf '%s' "$pairs_tsv" | awk -F '\t' '{printf "%s(%s) ", $1, $2}')"
+    else
+      disable_inbound_users_batch "$tag" "$pairs_tsv" || return 1
+    fi
+  done < <(jq -r '[.[].tag] | unique[]?' <<<"$violations_json")
+
+  disabled_count="$(jq -r 'length' <<<"$disabled_list")"
+  ENFORCE_RESULT_JSON="$(jq -cn \
+    --argjson dry "$([[ "$dry_run" == "1" ]] && printf true || printf false)" \
+    --arg now "$now_iso" \
+    --argjson checked "$checked" \
+    --argjson count "$disabled_count" \
+    --argjson items "$disabled_list" '
+    {dryRun:$dry, checkedAt:$now, checked:$checked, disabledCount:$count, disabled:$items}
+  ')"
+  if (( dry_run == 0 )); then
+    ok "配额与到期检查完成：共检查 $checked 条记录，本次禁用 $disabled_count 个用户。"
+  else
+    ok "[dry-run] 检查完成：共检查 $checked 条记录，命中 $disabled_count 个待禁用用户。"
+  fi
+}
+
+quota_schedule_status() {
+  local svc timer cron_f alpine_f active=0
+  svc="$(quota_systemd_service_file)"
+  timer="$(quota_systemd_timer_file)"
+  cron_f="$(quota_cron_file)"
+  alpine_f="$(quota_alpine_cron_file)"
+
+  if [[ -f "$timer" && -f "$svc" ]]; then
+    active=1
+    echo "systemd timer : $timer"
+    echo "systemd unit  : $svc"
+    if [[ "${XRAY_MANAGER_SKIP_INIT_CONTROL:-0}" != "1" ]] && command -v systemctl >/dev/null 2>&1; then
+      systemctl is-enabled "$(basename "$timer")" 2>/dev/null || true
+    fi
+  fi
+  if [[ -f "$alpine_f" ]]; then
+    active=1
+    echo "Alpine cron   : $alpine_f"
+  fi
+  if [[ -f "$cron_f" ]]; then
+    active=1
+    echo "Cron job      : $cron_f"
+  fi
+  if (( active == 0 )); then
+    echo "定时配额检查：未配置"
+  fi
+}
+
+install_quota_schedule() {
+  local interval="${1:-5}" launcher svc timer cron_f alpine_f backend
+  [[ "$interval" =~ ^[0-9]+$ ]] && (( interval >= 1 && interval <= 59 )) || {
+    err "检查间隔必须是 1-59 分钟：$interval"
+    return 1
+  }
+  launcher="${XRAY_MANAGER_LAUNCHER_PATH:-/usr/local/sbin/xraym}"
+  svc="$(quota_systemd_service_file)"
+  timer="$(quota_systemd_timer_file)"
+  cron_f="$(quota_cron_file)"
+  alpine_f="$(quota_alpine_cron_file)"
+  backend="${XRAY_MANAGER_QUOTA_SCHEDULE_BACKEND:-auto}"
+
+  if [[ "$backend" == "systemd" || ( "$backend" == "auto" && "${INIT_SYS:-}" == "systemd" && -d "$(dirname "$svc")" ) ]]; then
+    mkdir -p "$(dirname "$svc")" "$(dirname "$timer")"
+    cat >"$svc" <<EOF
+[Unit]
+Description=Xray Manager Quota and Expiry Enforcement
+After=xray.service
+
+[Service]
+Type=oneshot
+ExecStart=$launcher stats enforce
+EOF
+    cat >"$timer" <<EOF
+[Unit]
+Description=Run Xray Manager Quota Check Every ${interval} Minutes
+
+[Timer]
+OnCalendar=*:0/${interval}
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+    chmod 644 "$svc" "$timer"
+    if [[ "${XRAY_MANAGER_SKIP_INIT_CONTROL:-0}" != "1" ]] &&
+       command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+      systemctl daemon-reload
+      systemctl enable --now "$(basename "$timer")"
+    fi
+    ok "已安装 systemd 定时配额检查（每 ${interval} 分钟）：$timer"
+    return 0
+  fi
+
+  if [[ "$backend" == "alpine" || ( "$backend" == "auto" && ( "${INIT_SYS:-}" == "openrc" || -d "$(dirname "$alpine_f")" ) ) ]]; then
+    mkdir -p "$(dirname "$alpine_f")"
+    cat >"$alpine_f" <<EOF
+#!/bin/sh
+# Managed by xray-manager
+exec "$launcher" stats enforce >/dev/null 2>&1
+EOF
+    chmod 755 "$alpine_f"
+    ok "已安装 Alpine 周期配额检查脚本：$alpine_f"
+    return 0
+  fi
+
+  mkdir -p "$(dirname "$cron_f")"
+  cat >"$cron_f" <<EOF
+# Managed by xray-manager
+*/${interval} * * * * root $launcher stats enforce >/dev/null 2>&1
+EOF
+  chmod 644 "$cron_f"
+  ok "已安装 cron 定时配额检查（每 ${interval} 分钟）：$cron_f"
+}
+
+remove_quota_schedule() {
+  local svc timer cron_f alpine_f
+  svc="$(quota_systemd_service_file)"
+  timer="$(quota_systemd_timer_file)"
+  cron_f="$(quota_cron_file)"
+  alpine_f="$(quota_alpine_cron_file)"
+
+  if [[ "${XRAY_MANAGER_SKIP_INIT_CONTROL:-0}" != "1" ]] &&
+     command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    systemctl disable --now "$(basename "$timer")" >/dev/null 2>&1 || true
+  fi
+  rm -f "$timer" "$svc" "$cron_f" "$alpine_f"
+  if [[ "${XRAY_MANAGER_SKIP_INIT_CONTROL:-0}" != "1" ]] &&
+     command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
+  ok "已移除定时配额检查任务。"
+}
+
+show_traffic_stats_table() {
+  local limits summary="{}" raw key tag email used_up used_down used quota_bytes quota_str exp_str status
+  if stats_api_enabled; then
+    if sync_traffic_stats 2>/dev/null; then
+      raw="$(stats_query_raw_json 2>/dev/null || true)"
+      [[ -z "$raw" ]] || summary="$(stats_parse_summary_json "$raw" 2>/dev/null || printf '{}')"
+    fi
+  fi
+  limits="$(user_limits_read_json)" || return 1
+
+  echo
+  printf 'Stats API : %s\n' "$(stats_api_enabled && printf '已启用 (%s)' "$(stats_api_listen_addr)" || printf '未启用')"
+  printf '\n%-18s %-26s %-12s %-12s %-12s %-12s %-20s %-10s\n' \
+    "INBOUND" "USER / EMAIL" "UPLINK" "DOWNLINK" "USED" "QUOTA" "EXPIRES" "STATUS"
+  printf '%-18s %-26s %-12s %-12s %-12s %-12s %-20s %-10s\n' \
+    "------------------" "--------------------------" "------------" "------------" "------------" "------------" "--------------------" "----------"
+
+  local rows=0
+  while IFS=$'\t' read -r key tag email used_up used_down quota_bytes exp_str status; do
+    [[ -n "$key" ]] || continue
+    rows=1
+    used=$(( used_up + used_down ))
+    if (( quota_bytes > 0 )); then
+      quota_str="$(format_bytes "$quota_bytes")"
+    else
+      quota_str="unlimited"
+    fi
+    [[ -n "$exp_str" ]] || exp_str="never"
+    printf '%-18s %-26s %-12s %-12s %-12s %-12s %-20s %-10s\n' \
+      "$tag" "$email" "$(format_bytes "$used_up")" "$(format_bytes "$used_down")" \
+      "$(format_bytes "$used")" "$quota_str" "$exp_str" "$status"
+  done < <(jq -r '
+    (.users // {}) | to_entries[] |
+    [
+      .key,
+      .value.tag,
+      .value.email,
+      ((.value.usedUplink // 0) | tostring),
+      ((.value.usedDownlink // 0) | tostring),
+      ((.value.quotaBytes // 0) | tostring),
+      (.value.expiresAt // ""),
+      (if (.value.disabled // false) then "disabled:" + (.value.disabledReason // "manual") else "active" end)
+    ] | @tsv
+  ' <<<"$limits")
+  (( rows )) || echo "暂无用户流量或配额记录。"
+
+  local in_rows=0 in_tag in_up in_down
+  if jq -e '(.inbounds // {}) | length > 0' <<<"$summary" >/dev/null 2>&1; then
+    echo
+    printf '%-20s %-14s %-14s %-14s\n' "INBOUND" "UPLINK" "DOWNLINK" "LIVE TOTAL"
+    printf '%-20s %-14s %-14s %-14s\n' "--------------------" "--------------" "--------------" "--------------"
+    while IFS=$'\t' read -r in_tag in_up in_down; do
+      [[ -n "$in_tag" ]] || continue
+      in_rows=1
+      printf '%-20s %-14s %-14s %-14s\n' \
+        "$in_tag" "$(format_bytes "$in_up")" "$(format_bytes "$in_down")" "$(format_bytes "$((in_up + in_down))")"
+    done < <(jq -r '(.inbounds // {}) | to_entries[] | [.key, (.value.uplink|tostring), (.value.downlink|tostring)] | @tsv' <<<"$summary")
+  fi
+  (( in_rows )) || true
+  echo
+}
+
+choose_user_label_for_tag() {
+  local tag="$1" file limits
+  file="$(find_inbound_file "$tag" || true)"
+  [[ -n "$file" ]] || return 1
+  list_inbound_users_file "$file" 0
+  limits="$(user_limits_read_json)" || return 1
+  jq -r --arg tag "$tag" '
+    (.users // {}) | to_entries[]
+    | select(.value.tag == $tag and .value.disabled == true)
+    | "  [已禁用] " + .value.email + " (原因: " + (.value.disabledReason // "manual") + ")"
+  ' <<<"$limits"
+  ask_required "请输入目标用户备注/email（或用户名）"
+}
+
+interactive_set_user_limit() {
+  local selected_tag="${1:-}" tag label quota_spec expire_spec
+  tag="$(choose_inbound_tag "选择入站" "$selected_tag")" || return 1
+  label="$(choose_user_label_for_tag "$tag")" || return 1
+  quota_spec="$(ask_default "流量配额（如 50G、500M、0=不限，- 保持不变）" "-")"
+  expire_spec="$(ask_default "到期时间（如 +30d、2026-12-31、none=永久，- 保持不变）" "-")"
+  set_user_limit "$tag" "$label" "$quota_spec" "$expire_spec"
+}
+
+interactive_toggle_user_disabled() {
+  local selected_tag="${1:-}" tag label mode reset_ans=0 limits key
+  tag="$(choose_inbound_tag "选择入站" "$selected_tag")" || return 1
+  label="$(choose_user_label_for_tag "$tag")" || return 1
+  limits="$(user_limits_read_json)" || return 1
+  key="$(user_limit_key "$tag" "$label")"
+  if jq -e --arg key "$key" '.users[$key].disabled == true' <<<"$limits" >/dev/null 2>&1; then
+    echo "检测到用户当前已禁用。"
+    confirm "确认重新启用 $tag/$label？" || return 0
+    if confirm "启用时是否顺便清零累计流量？"; then
+      reset_ans=1
+    fi
+    enable_inbound_user_by_label "$tag" "$label" "$reset_ans" ""
+  else
+    mode="$(ask_default "停用原因备注" "manual")"
+    disable_inbound_user_by_label "$tag" "$label" "$mode"
+  fi
+}
+
+traffic_quota_menu() {
+  while true; do
+    clear || true
+    echo "========== 流量统计 / 用户配额与到期 =========="
+    echo "Stats API ：$(stats_api_enabled && printf '已启用 (%s)' "$(stats_api_listen_addr)" || printf '未启用')"
+    echo "1) 启用 / 修改本机 Stats API（仅 127.0.0.1）"
+    echo "2) 关闭 Stats API"
+    echo "3) 查看流量统计与配额状态"
+    echo "4) 设置用户流量配额 / 到期时间"
+    echo "5) 禁用 / 重新启用用户"
+    echo "6) 重置用户累计流量"
+    echo "7) 立即检查并禁用超限/到期用户"
+    echo "8) 预演检查（Dry-run，不修改配置）"
+    echo "9) 安装自动定时检查（systemd timer / cron）"
+    echo "10) 移除自动定时检查"
+    echo "11) 查看定时检查状态"
+    echo "0) 返回"
+    local c interval tag label
+    read -r -p "请选择: " c || true
+    case "$c" in
+      1) enable_stats_api || true; pause ;;
+      2) disable_stats_api || true; pause ;;
+      3) show_traffic_stats_table || true; pause ;;
+      4) interactive_set_user_limit || true; pause ;;
+      5) interactive_toggle_user_disabled || true; pause ;;
+      6)
+        tag="$(choose_inbound_tag "选择入站")" && label="$(choose_user_label_for_tag "$tag")" && reset_user_traffic "$tag" "$label" || true
+        pause
+        ;;
+      7) enforce_user_limits 0 || true; pause ;;
+      8) enforce_user_limits 1 || true; pause ;;
+      9)
+        interval="$(ask_default "自动检查间隔（分钟 1-59）" "5")"
+        install_quota_schedule "$interval" || true
+        pause
+        ;;
+      10) remove_quota_schedule || true; pause ;;
+      11) quota_schedule_status; pause ;;
+      0) return ;;
+    esac
+  done
+}
+
+# ==================== Subscription Export ====================
+
+subscription_resolve_host() {
+  local file="$1" explicit_host="${2:-}" listen sni
+  if [[ -n "$explicit_host" ]]; then
+    printf '%s' "$explicit_host"
+    return 0
+  fi
+  listen="$(jq -r '.inbounds[0].listen // empty' "$file")"
+  case "$listen" in
+    ""|0.0.0.0|::) ;;
+    *) printf '%s' "$listen"; return 0 ;;
+  esac
+  sni="$(jq -r '
+    .inbounds[0].streamSettings.tlsSettings.serverName //
+    empty
+  ' "$file")"
+  if [[ -n "$sni" ]]; then
+    printf '%s' "$sni"
+    return 0
+  fi
+  err "无法自动推断入站 $(jq -r '.inbounds[0].tag // empty' "$file") 的公网域名/IP，请通过 --host 指定。"
+  return 1
+}
+
+subscription_collect_entries_json() {
+  local host_override="${1:-}" filter_tag="${2:-}" filter_user="${3:-}"
+  local entries_json='[]' found_file=0 file tag protocol port user_count idx_list i
+  local label flow id password auth method master user_method transport security sni alpn
+  local path host service_name mode reality_sni reality_sid reality_pbk host_resolved link remark
+
+  shopt -s nullglob
+  for file in "$CONF_DIR"/10_inbound_*.json; do
+    tag="$(jq -r '.inbounds[0].tag // empty' "$file")"
+    [[ -n "$tag" ]] || continue
+    if [[ -n "$filter_tag" && "$tag" != "$filter_tag" ]]; then
+      continue
+    fi
+    found_file=1
+    protocol="$(jq -r '.inbounds[0].protocol // empty' "$file")"
+    case "$protocol" in
+      vless|vmess|trojan|shadowsocks|hysteria|socks|http) ;;
+      *) continue ;;
+    esac
+    port="$(jq -r '.inbounds[0].port // empty' "$file")"
+    [[ "$port" =~ ^[0-9]+$ ]] || continue
+    host_resolved="$(subscription_resolve_host "$file" "$host_override")" || return 1
+
+    transport="$(jq -r '.inbounds[0].streamSettings.method // .inbounds[0].streamSettings.network // "raw"' "$file")"
+    security="$(jq -r '.inbounds[0].streamSettings.security // "none"' "$file")"
+    if [[ "$protocol" == "hysteria" ]]; then
+      transport="hysteria"
+      [[ "$security" == "none" ]] && security="tls"
+    fi
+    sni="$(jq -r '.inbounds[0].streamSettings.tlsSettings.serverName // empty' "$file")"
+    alpn="$(jq -c '.inbounds[0].streamSettings.tlsSettings.alpn // []' "$file")"
+    path="$(jq -r '
+      .inbounds[0].streamSettings |
+      (.xhttpSettings.path // .wsSettings.path // .httpupgradeSettings.path // "")
+    ' "$file")"
+    host="$(jq -r '
+      .inbounds[0].streamSettings |
+      (.xhttpSettings.host // .wsSettings.host // .httpupgradeSettings.host // .grpcSettings.authority // "")
+    ' "$file")"
+    service_name="$(jq -r '.inbounds[0].streamSettings.grpcSettings.serviceName // empty' "$file")"
+    mode="$(jq -r '
+      .inbounds[0].streamSettings |
+      (.xhttpSettings.mode // .grpcSettings.mode // "")
+    ' "$file")"
+    reality_sni=""
+    reality_sid=""
+    reality_pbk=""
+    if [[ "$security" == "reality" ]]; then
+      reality_sni="$(jq -r '.inbounds[0].streamSettings.realitySettings.serverNames[0] // empty' "$file")"
+      reality_sid="$(jq -r '.inbounds[0].streamSettings.realitySettings.shortIds[0] // empty' "$file")"
+      reality_pbk="$(reality_public_from_file "$file" || true)"
+      [[ -n "$reality_pbk" ]] || {
+        err "入站 $tag 的 REALITY 公钥推导失败，无法导出订阅。"
+        return 1
+      }
+    fi
+
+    user_count="$(jq -r '(.inbounds[0].settings.users // []) | length' "$file")"
+    idx_list=()
+    if [[ "$protocol" == "shadowsocks" ]] && (( user_count == 0 )); then
+      idx_list=(0)
+    else
+      for ((i = 1; i <= user_count; i++)); do
+        idx_list+=("$i")
+      done
+    fi
+
+    for i in "${idx_list[@]}"; do
+      if (( i == 0 )); then
+        label="$(jq -r '.inbounds[0].settings.email // "default"' "$file")"
+        method="$(jq -r '.inbounds[0].settings.method // empty' "$file")"
+        password="$(jq -r '.inbounds[0].settings.password // empty' "$file")"
+        id=""
+        flow=""
+        auth=""
+      else
+        local arr_i=$((i - 1))
+        label="$(jq -r --argjson idx "$arr_i" '.inbounds[0].settings.users[$idx] | (.email // .user // ("user-" + (($idx + 1) | tostring)))' "$file")"
+        id="$(jq -r --argjson idx "$arr_i" '.inbounds[0].settings.users[$idx].id // empty' "$file")"
+        flow="$(jq -r --argjson idx "$arr_i" '.inbounds[0] as $in | ($in.settings.users[$idx].flow // $in.settings.flow // "")' "$file")"
+        auth="$(jq -r --argjson idx "$arr_i" '.inbounds[0].settings.users[$idx].auth // empty' "$file")"
+        if [[ "$protocol" == "shadowsocks" ]]; then
+          method="$(jq -r '.inbounds[0].settings.method // empty' "$file")"
+          master="$(jq -r '.inbounds[0].settings.password // empty' "$file")"
+          password="$(jq -r --argjson idx "$arr_i" '.inbounds[0].settings.users[$idx].password // empty' "$file")"
+          user_method="$(jq -r --argjson idx "$arr_i" '.inbounds[0].settings.users[$idx].method // empty' "$file")"
+          if [[ "$method" == 2022-* ]]; then
+            password="${master}:${password}"
+          else
+            method="${user_method:-$method}"
+          fi
+        else
+          method=""
+          password="$(jq -r --argjson idx "$arr_i" '.inbounds[0].settings.users[$idx] | (.password // .pass // empty)' "$file")"
+        fi
+      fi
+
+      if [[ -n "$filter_user" ]]; then
+        if [[ "$filter_user" =~ ^[0-9]+$ ]]; then
+          [[ "$i" == "$filter_user" ]] || continue
+        else
+          [[ "$label" == "$filter_user" ]] || continue
+        fi
+      fi
+
+      if (( ${#idx_list[@]} > 1 )) || [[ -n "$label" && "$label" != "default" ]]; then
+        remark="${tag}:${label}"
+      else
+        remark="$tag"
+      fi
+
+      build_share_link "$file" "$i" "$host_resolved" "$remark" || return 1
+      link="$SHARE_LINK"
+      entries_json="$(jq -c \
+        --arg tag "$tag" \
+        --arg remark "$remark" \
+        --arg protocol "$protocol" \
+        --arg server "$host_resolved" \
+        --argjson port "$port" \
+        --arg label "$label" \
+        --arg id "$id" \
+        --arg flow "$flow" \
+        --arg password "$password" \
+        --arg auth "$auth" \
+        --arg method "$method" \
+        --arg transport "$transport" \
+        --arg security "$security" \
+        --arg sni "$sni" \
+        --argjson alpn "$alpn" \
+        --arg path "$path" \
+        --arg host "$host" \
+        --arg service "$service_name" \
+        --arg mode "$mode" \
+        --arg rsni "$reality_sni" \
+        --arg rsid "$reality_sid" \
+        --arg rpbk "$reality_pbk" \
+        --arg link "$link" '
+        . + [{
+          tag: $tag,
+          remark: $remark,
+          protocol: $protocol,
+          server: $server,
+          port: $port,
+          label: $label,
+          id: $id,
+          flow: $flow,
+          password: $password,
+          auth: $auth,
+          method: $method,
+          transport: $transport,
+          security: $security,
+          sni: $sni,
+          alpn: $alpn,
+          path: $path,
+          host: $host,
+          serviceName: $service,
+          mode: $mode,
+          realitySni: $rsni,
+          realityShortId: $rsid,
+          realityPublicKey: $rpbk,
+          link: $link
+        }]
+      ' <<<"$entries_json")"
+    done
+  done
+  shopt -u nullglob
+
+  if [[ -n "$filter_tag" ]] && (( found_file == 0 )); then
+    err "未找到受管入站：$filter_tag"
+    return 1
+  fi
+  if [[ "$(jq -r 'length' <<<"$entries_json")" -eq 0 ]]; then
+    err "没有符合条件的可导出节点。"
+    return 1
+  fi
+  printf '%s' "$entries_json"
+}
+
+render_subscription_base64() {
+  local entries_json="$1"
+  jq -r '.[].link' <<<"$entries_json" | base64 | tr -d '\n'
+  printf '\n'
+}
+
+render_subscription_singbox() {
+  local entries_json="$1" node outbounds='[]' tags='[]'
+  local proto transport security remark
+  while IFS= read -r node; do
+    [[ -n "$node" ]] || continue
+    proto="$(jq -r '.protocol' <<<"$node")"
+    transport="$(jq -r '.transport' <<<"$node")"
+    security="$(jq -r '.security' <<<"$node")"
+    remark="$(jq -r '.remark' <<<"$node")"
+
+    case "$proto" in
+      socks|http)
+        warn "sing-box 订阅跳过 $remark（不支持直接作为代理订阅导出 $proto）。"
+        continue
+        ;;
+    esac
+    case "$transport" in
+      mkcp|xhttp)
+        warn "sing-box 订阅跳过 $remark（不支持传输 $transport）。"
+        continue
+        ;;
+    esac
+    if [[ "$proto" == "vless" || "$proto" == "vmess" || "$proto" == "trojan" ]]; then
+      :
+    elif [[ "$proto" != "shadowsocks" && "$proto" != "hysteria" ]]; then
+      warn "sing-box 订阅跳过 $remark（不支持协议 $proto）。"
+      continue
+    fi
+
+    local sb_tls='null' sb_transport='null' sb_node
+    case "$security" in
+      tls)
+        sb_tls="$(jq -c '
+          {enabled:true, server_name:(if .sni != "" then .sni else .server end)} +
+          (if (.alpn | length) > 0 then {alpn:.alpn} else {} end)
+        ' <<<"$node")"
+        ;;
+      reality)
+        sb_tls="$(jq -c '
+          {
+            enabled: true,
+            server_name: (if .realitySni != "" then .realitySni else .server end),
+            utls: {enabled:true, fingerprint:"chrome"},
+            reality: {enabled:true, public_key:.realityPublicKey, short_id:.realityShortId}
+          }
+        ' <<<"$node")"
+        ;;
+    esac
+
+    case "$transport" in
+      websocket)
+        sb_transport="$(jq -c '
+          {type:"ws", path:(if .path != "" then .path else "/" end)} +
+          (if .host != "" then {headers:{Host:.host}} else {} end)
+        ' <<<"$node")"
+        ;;
+      grpc)
+        sb_transport="$(jq -c '
+          {type:"grpc", service_name:.serviceName}
+        ' <<<"$node")"
+        ;;
+      httpupgrade)
+        sb_transport="$(jq -c '
+          {type:"httpupgrade", path:(if .path != "" then .path else "/" end)} +
+          (if .host != "" then {host:.host} else {} end)
+        ' <<<"$node")"
+        ;;
+    esac
+
+    case "$proto" in
+      vless)
+        sb_node="$(jq -c --argjson tls "$sb_tls" --argjson tr "$sb_transport" '
+          {
+            type:"vless",
+            tag:.remark,
+            server:.server,
+            server_port:.port,
+            uuid:.id
+          } +
+          (if .flow != "" then {flow:.flow} else {} end) +
+          (if $tls != null then {tls:$tls} else {} end) +
+          (if $tr != null then {transport:$tr} else {} end)
+        ' <<<"$node")"
+        ;;
+      vmess)
+        sb_node="$(jq -c --argjson tls "$sb_tls" --argjson tr "$sb_transport" '
+          {
+            type:"vmess",
+            tag:.remark,
+            server:.server,
+            server_port:.port,
+            uuid:.id,
+            security:"auto",
+            alter_id:0
+          } +
+          (if $tls != null then {tls:$tls} else {} end) +
+          (if $tr != null then {transport:$tr} else {} end)
+        ' <<<"$node")"
+        ;;
+      trojan)
+        sb_node="$(jq -c --argjson tls "$sb_tls" --argjson tr "$sb_transport" '
+          {
+            type:"trojan",
+            tag:.remark,
+            server:.server,
+            server_port:.port,
+            password:.password
+          } +
+          (if $tls != null then {tls:$tls} else {} end) +
+          (if $tr != null then {transport:$tr} else {} end)
+        ' <<<"$node")"
+        ;;
+      shadowsocks)
+        sb_node="$(jq -c '
+          {
+            type:"shadowsocks",
+            tag:.remark,
+            server:.server,
+            server_port:.port,
+            method:.method,
+            password:.password
+          }
+        ' <<<"$node")"
+        ;;
+      hysteria)
+        sb_node="$(jq -c --argjson tls "$sb_tls" '
+          {
+            type:"hysteria2",
+            tag:.remark,
+            server:.server,
+            server_port:.port,
+            password:.auth,
+            tls:(if $tls != null then $tls else {enabled:true, server_name:.server} end)
+          }
+        ' <<<"$node")"
+        ;;
+    esac
+
+    outbounds="$(jq -c --argjson n "$sb_node" '. + [$n]' <<<"$outbounds")"
+    tags="$(jq -c --arg t "$remark" '. + [$t]' <<<"$tags")"
+  done < <(jq -c '.[]' <<<"$entries_json")
+
+  if [[ "$(jq -r 'length' <<<"$tags")" -eq 0 ]]; then
+    err "没有可写入 sing-box 订阅的兼容节点。"
+    return 1
+  fi
+
+  jq -n --argjson nodes "$outbounds" --argjson tags "$tags" '
+    {
+      log: {level:"warn"},
+      inbounds: [
+        {type:"mixed", tag:"mixed-in", listen:"127.0.0.1", listen_port:2080}
+      ],
+      outbounds: (
+        [
+          {type:"selector", tag:"proxy", outbounds:(["auto"] + $tags + ["direct"]), default:"auto"},
+          {type:"urltest", tag:"auto", outbounds:$tags, url:"https://www.gstatic.com/generate_204", interval:"5m"}
+        ] + $nodes + [
+          {type:"direct", tag:"direct"}
+        ]
+      ),
+      route: {
+        final: "proxy",
+        rules: [
+          {ip_is_private:true, outbound:"direct"}
+        ]
+      }
+    }
+  '
+}
+
+yaml_quote() {
+  jq -rn --arg v "$1" '$v | @json'
+}
+
+render_subscription_mihomo() {
+  local entries_json="$1" node proto transport security remark server port
+  local id flow password auth method sni path host service_name rsni rsid rpbk
+  local proxies_yaml="" proxy_names=()
+
+  while IFS= read -r node; do
+    [[ -n "$node" ]] || continue
+    proto="$(jq -r '.protocol' <<<"$node")"
+    transport="$(jq -r '.transport' <<<"$node")"
+    security="$(jq -r '.security' <<<"$node")"
+    remark="$(jq -r '.remark' <<<"$node")"
+    server="$(jq -r '.server' <<<"$node")"
+    port="$(jq -r '.port' <<<"$node")"
+    id="$(jq -r '.id' <<<"$node")"
+    flow="$(jq -r '.flow' <<<"$node")"
+    password="$(jq -r '.password' <<<"$node")"
+    auth="$(jq -r '.auth' <<<"$node")"
+    method="$(jq -r '.method' <<<"$node")"
+    sni="$(jq -r '.sni' <<<"$node")"
+    path="$(jq -r '.path' <<<"$node")"
+    host="$(jq -r '.host' <<<"$node")"
+    service_name="$(jq -r '.serviceName' <<<"$node")"
+    rsni="$(jq -r '.realitySni' <<<"$node")"
+    rsid="$(jq -r '.realityShortId' <<<"$node")"
+    rpbk="$(jq -r '.realityPublicKey' <<<"$node")"
+
+    case "$proto" in
+      socks|http)
+        warn "Mihomo 订阅跳过 $remark（不支持导出 $proto）。"
+        continue
+        ;;
+    esac
+    case "$transport" in
+      mkcp|xhttp)
+        warn "Mihomo 订阅跳过 $remark（不支持传输 $transport）。"
+        continue
+        ;;
+    esac
+
+    proxy_names+=("$remark")
+    case "$proto" in
+      vless|vmess|trojan)
+        proxies_yaml+="  - name: $(yaml_quote "$remark")"$'\n'
+        proxies_yaml+="    type: $proto"$'\n'
+        proxies_yaml+="    server: $(yaml_quote "$server")"$'\n'
+        proxies_yaml+="    port: $port"$'\n'
+        proxies_yaml+="    udp: true"$'\n'
+        if [[ "$proto" == "vless" || "$proto" == "vmess" ]]; then
+          proxies_yaml+="    uuid: $(yaml_quote "$id")"$'\n'
+          if [[ "$proto" == "vless" && -n "$flow" ]]; then
+            proxies_yaml+="    flow: $(yaml_quote "$flow")"$'\n'
+          fi
+          if [[ "$proto" == "vmess" ]]; then
+            proxies_yaml+="    alterId: 0"$'\n'
+            proxies_yaml+="    cipher: auto"$'\n'
+          fi
+        else
+          proxies_yaml+="    password: $(yaml_quote "$password")"$'\n'
+        fi
+
+        if [[ "$security" == "tls" || "$security" == "reality" ]]; then
+          if [[ "$proto" == "trojan" ]]; then
+            proxies_yaml+="    sni: $(yaml_quote "${sni:-$server}")"$'\n'
+          else
+            proxies_yaml+="    tls: true"$'\n'
+            if [[ "$security" == "reality" ]]; then
+              proxies_yaml+="    servername: $(yaml_quote "${rsni:-$server}")"$'\n'
+              proxies_yaml+="    client-fingerprint: chrome"$'\n'
+              proxies_yaml+="    reality-opts:"$'\n'
+              proxies_yaml+="      public-key: $(yaml_quote "$rpbk")"$'\n'
+              [[ -z "$rsid" ]] || proxies_yaml+="      short-id: $(yaml_quote "$rsid")"$'\n'
+            else
+              proxies_yaml+="    servername: $(yaml_quote "${sni:-$server}")"$'\n'
+            fi
+          fi
+        fi
+
+        case "$transport" in
+          websocket)
+            proxies_yaml+="    network: ws"$'\n'
+            proxies_yaml+="    ws-opts:"$'\n'
+            proxies_yaml+="      path: $(yaml_quote "${path:-/}")"$'\n'
+            if [[ -n "$host" ]]; then
+              proxies_yaml+="      headers:"$'\n'
+              proxies_yaml+="        Host: $(yaml_quote "$host")"$'\n'
+            fi
+            ;;
+          grpc)
+            proxies_yaml+="    network: grpc"$'\n'
+            proxies_yaml+="    grpc-opts:"$'\n'
+            proxies_yaml+="      grpc-service-name: $(yaml_quote "$service_name")"$'\n'
+            ;;
+          httpupgrade)
+            proxies_yaml+="    network: ws"$'\n'
+            proxies_yaml+="    ws-opts:"$'\n'
+            proxies_yaml+="      path: $(yaml_quote "${path:-/}")"$'\n'
+            proxies_yaml+="      v2ray-http-upgrade: true"$'\n'
+            if [[ -n "$host" ]]; then
+              proxies_yaml+="      headers:"$'\n'
+              proxies_yaml+="        Host: $(yaml_quote "$host")"$'\n'
+            fi
+            ;;
+        esac
+        ;;
+      shadowsocks)
+        proxies_yaml+="  - name: $(yaml_quote "$remark")"$'\n'
+        proxies_yaml+="    type: ss"$'\n'
+        proxies_yaml+="    server: $(yaml_quote "$server")"$'\n'
+        proxies_yaml+="    port: $port"$'\n'
+        proxies_yaml+="    cipher: $(yaml_quote "$method")"$'\n'
+        proxies_yaml+="    password: $(yaml_quote "$password")"$'\n'
+        proxies_yaml+="    udp: true"$'\n'
+        ;;
+      hysteria)
+        proxies_yaml+="  - name: $(yaml_quote "$remark")"$'\n'
+        proxies_yaml+="    type: hysteria2"$'\n'
+        proxies_yaml+="    server: $(yaml_quote "$server")"$'\n'
+        proxies_yaml+="    port: $port"$'\n'
+        proxies_yaml+="    password: $(yaml_quote "$auth")"$'\n'
+        proxies_yaml+="    sni: $(yaml_quote "${sni:-$server}")"$'\n'
+        proxies_yaml+="    skip-cert-verify: false"$'\n'
+        ;;
+      *)
+        warn "Mihomo 订阅跳过 $remark（不支持协议 $proto）。"
+        continue
+        ;;
+    esac
+  done < <(jq -c '.[]' <<<"$entries_json")
+
+  if (( ${#proxy_names[@]} == 0 )); then
+    err "没有可写入 Mihomo 订阅的兼容节点。"
+    return 1
+  fi
+
+  cat <<'YAML'
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: warning
+proxies:
+YAML
+  printf '%s' "$proxies_yaml"
+  echo "proxy-groups:"
+  echo "  - name: PROXY"
+  echo "    type: select"
+  echo "    proxies:"
+  echo "      - AUTO"
+  local pname
+  for pname in "${proxy_names[@]}"; do
+    printf '      - %s\n' "$(yaml_quote "$pname")"
+  done
+  echo "      - DIRECT"
+  echo "  - name: AUTO"
+  echo "    type: url-test"
+  echo "    url: https://www.gstatic.com/generate_204"
+  echo "    interval: 300"
+  echo "    proxies:"
+  for pname in "${proxy_names[@]}"; do
+    printf '      - %s\n' "$(yaml_quote "$pname")"
+  done
+  cat <<'YAML'
+rules:
+  - GEOIP,LAN,DIRECT,no-resolve
+  - MATCH,PROXY
+YAML
+}
+
+export_subscription() {
+  local format="${1:-base64}" host="${2:-}" filter_tag="${3:-}" filter_user="${4:-}" output_file="${5:-}"
+  local entries_json rendered tmp out_dir
+
+  case "$format" in
+    base64|sing-box|mihomo) ;;
+    *)
+      err "不支持的订阅格式：$format（支持 base64、sing-box、mihomo）"
+      return 1
+      ;;
+  esac
+
+  entries_json="$(subscription_collect_entries_json "$host" "$filter_tag" "$filter_user")" || return 1
+  case "$format" in
+    base64) rendered="$(render_subscription_base64 "$entries_json")" || return 1 ;;
+    sing-box) rendered="$(render_subscription_singbox "$entries_json")" || return 1 ;;
+    mihomo) rendered="$(render_subscription_mihomo "$entries_json")" || return 1 ;;
+  esac
+
+  if [[ -n "$output_file" ]]; then
+    out_dir="$(dirname "$output_file")"
+    mkdir -p "$out_dir"
+    tmp="$(mktemp "${out_dir}/.sub-export.XXXXXX")"
+    printf '%s\n' "$rendered" >"$tmp"
+    chmod 600 "$tmp"
+    chown root:root "$tmp" 2>/dev/null || true
+    mv "$tmp" "$output_file"
+    ok "订阅已导出到文件（权限 600）：$output_file"
+  else
+    printf '%s\n' "$rendered"
+  fi
+}
+
+subscription_export_menu() {
+  local scope tag="" host format_choice format dest output_file=""
+  clear || true
+  echo "========== 订阅导出（Base64 / sing-box / mihomo）=========="
+  info "为遵守安全基线，本功能仅导出到终端或本地 mode 600 文件，不开启公网无认证订阅端口。"
+  echo "1) 导出全部受管入站节点"
+  echo "2) 仅导出指定入站"
+  echo "0) 返回"
+  read -r -p "请选择 [1]: " scope || true
+  case "${scope:-1}" in
+    1) tag="" ;;
+    2) tag="$(choose_inbound_tag "选择要导出的入站")" || return 1 ;;
+    0) return 0 ;;
+    *) err "无效选择：$scope"; return 1 ;;
+  esac
+
+  host="$(ask_default "客户端连接域名/IP（留空则尝试从 listen/SNI 推断）" "")"
+  echo
+  echo "导出格式："
+  echo "1) base64（通用 v2rayN / Shadowrocket 订阅文本）"
+  echo "2) sing-box（完整 JSON 配置）"
+  echo "3) mihomo（Clash Meta YAML 配置）"
+  read -r -p "请选择 [1]: " format_choice || true
+  case "${format_choice:-1}" in
+    1) format="base64" ;;
+    2) format="sing-box" ;;
+    3) format="mihomo" ;;
+    *) err "无效选择：$format_choice"; return 1 ;;
+  esac
+
+  echo
+  echo "输出方式："
+  echo "1) 保存到本地文件（chmod 600）"
+  echo "2) 直接在终端打印"
+  read -r -p "请选择 [1]: " dest || true
+  if [[ "${dest:-1}" == "1" ]]; then
+    output_file="$(ask_default "保存路径" "${STATE_DIR}/exports/subscription-${format}.txt")"
+    export_subscription "$format" "$host" "$tag" "" "$output_file"
+  else
+    warn "导出内容包含完整节点认证凭据，请勿粘贴到公开位置。"
+    confirm "确认在终端打印？" || return 0
+    export_subscription "$format" "$host" "$tag" "" ""
+  fi
+}
+
+# ==================== Non-Interactive CLI ====================
+
+cli_usage() {
+  cat <<'EOF'
+Xray Manager CLI 子命令：
+  xraym status [--json]
+  xraym inbound list [--json]
+  xraym inbound show <tag> [--json]
+  xraym user list [<tag>] [--reveal] [--json]
+  xraym user add <tag> [--email <email>] [--credential <secret>] [--flow <flow>] [--quota <size>] [--expire <date|+Nd>] [--yes] [--json]
+  xraym user remove <tag> <email> [--yes] [--json]
+  xraym user disable <tag> <email> [--reason <reason>] [--json]
+  xraym user enable <tag> <email> [--reset-usage] [--expire <date|+Nd>] [--json]
+  xraym user limit <tag> <email> [--quota <size|0|none>] [--expire <date|+Nd|none>] [--reset-usage] [--json]
+  xraym stats [--json]
+  xraym stats enable [--port <10085>] [--json]
+  xraym stats disable [--json]
+  xraym stats sync [--json]
+  xraym stats enforce [--dry-run] [--json]
+  xraym stats schedule <install|remove|status> [--interval <min>] [--json]
+  xraym link [<tag>] [--user <email|index>] [--host <host>] [--remark <name>] [--all] [--json]
+  xraym sub export --format <base64|sing-box|mihomo> [--host <host>] [--tag <tag>] [--user <email|index>] [--output <file>]
+  xraym backup [create|list|prune] [--keep <N>] [--json]
+EOF
+}
+
+cli_inbound_json_array() {
+  local tag protocol listen port transport security users source file rows='[]'
+  while IFS=$'\t' read -r tag protocol listen port transport security users source file; do
+    [[ -n "$file" ]] || continue
+    rows="$(jq -c \
+      --arg tag "$tag" \
+      --arg protocol "$protocol" \
+      --arg listen "$listen" \
+      --arg port "$port" \
+      --arg transport "$transport" \
+      --arg security "$security" \
+      --arg users "$users" \
+      --arg source "$source" \
+      --arg file "$file" '
+      . + [{
+        tag: $tag,
+        protocol: $protocol,
+        listen: $listen,
+        port: ($port | tonumber? // $port),
+        transport: $transport,
+        security: $security,
+        usersSummary: $users,
+        source: $source,
+        file: $file
+      }]
+    ' <<<"$rows")"
+  done < <(inbound_inventory_rows)
+  printf '%s' "$rows"
+}
+
+cli_status() {
+  local json_mode=0 arg
+  while (($#)); do
+    arg="$1"
+    case "$arg" in
+      --json) json_mode=1; shift ;;
+      *) err "未知参数：$arg"; return 2 ;;
+    esac
+  done
+
+  if (( json_mode == 0 )); then
+    system_info
+    return 0
+  fi
+
+  local xray_ver="" svc_state="inactive" inbounds_json stats_listen="" limits_json tracked_count disabled_count
+  if xray_exists; then
+    xray_ver="$(xray_current_version 2>/dev/null || "$XRAY_BIN" version 2>/dev/null | head -n 1 || true)"
+  fi
+  if xray_service_active; then
+    svc_state="active"
+  fi
+  inbounds_json="$(cli_inbound_json_array)"
+  stats_listen="$(stats_api_listen_addr)"
+  limits_json="$(user_limits_read_json)" || return 1
+  tracked_count="$(jq -r '(.users // {}) | length' <<<"$limits_json")"
+  disabled_count="$(jq -r '[(.users // {})[] | select(.disabled == true)] | length' <<<"$limits_json")"
+
+  jq -n \
+    --arg scriptVersion "$SCRIPT_VERSION" \
+    --arg xrayVersion "$xray_ver" \
+    --arg serviceState "$svc_state" \
+    --arg os "$OS_ID" \
+    --arg init "$INIT_SYS" \
+    --arg confDir "$CONF_DIR" \
+    --argjson statsEnabled "$(stats_api_enabled && printf true || printf false)" \
+    --arg statsListen "$stats_listen" \
+    --argjson trackedUsers "$tracked_count" \
+    --argjson disabledUsers "$disabled_count" \
+    --argjson inbounds "$inbounds_json" '
+    {
+      scriptVersion: $scriptVersion,
+      xrayVersion: $xrayVersion,
+      serviceState: $serviceState,
+      os: $os,
+      init: $init,
+      confDir: $confDir,
+      statsApi: {
+        enabled: $statsEnabled,
+        listen: $statsListen
+      },
+      quota: {
+        trackedUsers: $trackedUsers,
+        disabledUsers: $disabledUsers
+      },
+      inboundCount: ($inbounds | length),
+      inbounds: $inbounds
+    }
+  '
+}
+
+cli_inbound() {
+  local sub="${1:-list}" json_mode=0 tag="" file arg
+  if [[ "$sub" == -* ]]; then
+    sub="list"
+  else
+    shift || true
+  fi
+
+  case "$sub" in
+    list)
+      while (($#)); do
+        arg="$1"
+        case "$arg" in
+          --json) json_mode=1; shift ;;
+          *) err "未知参数：$arg"; return 2 ;;
+        esac
+      done
+      if (( json_mode )); then
+        cli_inbound_json_array | jq .
+      else
+        list_inbounds
+      fi
+      ;;
+    show)
+      tag="${1:-}"
+      [[ -n "$tag" && "$tag" != -* ]] || { err "用法：xraym inbound show <tag> [--json]"; return 2; }
+      shift
+      while (($#)); do
+        arg="$1"
+        case "$arg" in
+          --json) json_mode=1; shift ;;
+          *) err "未知参数：$arg"; return 2 ;;
+        esac
+      done
+      file="$(find_inbound_file "$tag" || true)"
+      [[ -n "$file" ]] || { err "未找到入站 Tag：$tag"; return 1; }
+      if (( json_mode )); then
+        jq --arg file "$file" '{file:$file, inbound:.inbounds[0]}' "$file"
+      else
+        show_inbound_summary_file "$file"
+      fi
+      ;;
+    *)
+      err "未知 inbound 子命令：$sub"
+      return 2
+      ;;
+  esac
+}
+
+cli_collect_users_json() {
+  local filter_tag="${1:-}" reveal="${2:-0}"
+  local limits rows='[]' file tag protocol count i label cred cred_out flow key rec status quota used exp
+  limits="$(user_limits_read_json)" || return 1
+
+  shopt -s nullglob
+  for file in "$CONF_DIR"/*.json; do
+    tag="$(jq -r '.inbounds[0].tag // empty' "$file" 2>/dev/null || true)"
+    [[ -n "$tag" ]] || continue
+    [[ -z "$filter_tag" || "$tag" == "$filter_tag" ]] || continue
+    protocol="$(jq -r '.inbounds[0].protocol // empty' "$file")"
+    count="$(jq -r '(.inbounds[0].settings.users // []) | length' "$file")"
+    for ((i = 0; i < count; i++)); do
+      label="$(jq -r --argjson i "$i" '.inbounds[0].settings.users[$i] | (.email // .user // ("user-" + (($i + 1)|tostring)))' "$file")"
+      cred="$(jq -r --argjson i "$i" '.inbounds[0].settings.users[$i] | (.id // .password // .auth // .pass // "")' "$file")"
+      flow="$(jq -r --argjson i "$i" '.inbounds[0].settings.users[$i] | (.flow // .method // "")' "$file")"
+      cred_out="$cred"
+      (( reveal == 1 )) || cred_out="$(mask_credential "$cred")"
+      key="$(user_limit_key "$tag" "$label")"
+      rec="$(jq -c --arg k "$key" '.users[$k] // {}' <<<"$limits")"
+      quota="$(jq -r '.quotaBytes // 0' <<<"$rec")"
+      used="$(jq -r '((.usedUplink // 0) + (.usedDownlink // 0))' <<<"$rec")"
+      exp="$(jq -r '.expiresAt // ""' <<<"$rec")"
+      rows="$(jq -c \
+        --arg tag "$tag" \
+        --arg protocol "$protocol" \
+        --arg email "$label" \
+        --arg credential "$cred_out" \
+        --arg flow "$flow" \
+        --arg status "active" \
+        --argjson quota "$quota" \
+        --argjson used "$used" \
+        --arg exp "$exp" '
+        . + [{
+          tag:$tag, protocol:$protocol, email:$email, credential:$credential,
+          flow:$flow, status:$status, quotaBytes:$quota, usedBytes:$used, expiresAt:$exp
+        }]
+      ' <<<"$rows")"
+    done
+  done
+  shopt -u nullglob
+
+  while IFS=$'\t' read -r tag label cred flow status quota used exp; do
+    [[ -n "$tag" ]] || continue
+    [[ -z "$filter_tag" || "$tag" == "$filter_tag" ]] || continue
+    cred_out="$cred"
+    (( reveal == 1 )) || cred_out="$(mask_credential "$cred")"
+    rows="$(jq -c \
+      --arg tag "$tag" \
+      --arg protocol "" \
+      --arg email "$label" \
+      --arg credential "$cred_out" \
+      --arg flow "$flow" \
+      --arg status "$status" \
+      --argjson quota "$quota" \
+      --argjson used "$used" \
+      --arg exp "$exp" '
+      . + [{
+        tag:$tag, protocol:$protocol, email:$email, credential:$credential,
+        flow:$flow, status:$status, quotaBytes:$quota, usedBytes:$used, expiresAt:$exp
+      }]
+    ' <<<"$rows")"
+  done < <(jq -r '
+    (.users // {}) | to_entries[]
+    | select(.value.disabled == true)
+    | [
+        .value.tag,
+        .value.email,
+        (.value.disabledUser.id // .value.disabledUser.password // .value.disabledUser.auth // .value.disabledUser.pass // ""),
+        (.value.disabledUser.flow // .value.disabledUser.method // ""),
+        ("disabled:" + (.value.disabledReason // "manual")),
+        ((.value.quotaBytes // 0) | tostring),
+        (((.value.usedUplink // 0) + (.value.usedDownlink // 0)) | tostring),
+        (.value.expiresAt // "")
+      ] | @tsv
+  ' <<<"$limits")
+
+  printf '%s' "$rows"
+}
+
+cli_user() {
+  local sub="${1:-list}" json_mode=0 reveal=0 assume_yes=0 arg
+  if [[ "$sub" == -* ]]; then
+    sub="list"
+  else
+    shift || true
+  fi
+
+  case "$sub" in
+    list)
+      local filter_tag="" rows
+      if [[ $# -gt 0 && "${1:-}" != -* ]]; then
+        filter_tag="$1"
+        shift
+      fi
+      while (($#)); do
+        arg="$1"
+        case "$arg" in
+          --reveal) reveal=1; shift ;;
+          --json) json_mode=1; shift ;;
+          *) err "未知参数：$arg"; return 2 ;;
+        esac
+      done
+      rows="$(cli_collect_users_json "$filter_tag" "$reveal")" || return 1
+      if (( json_mode )); then
+        jq . <<<"$rows"
+      else
+        printf '\n%-18s %-26s %-24s %-16s %-18s\n' "TAG" "USER/EMAIL" "CREDENTIAL" "STATUS" "USED/QUOTA"
+        printf '%-18s %-26s %-24s %-16s %-18s\n' "------------------" "--------------------------" "------------------------" "----------------" "------------------"
+        local t e c st u q
+        while IFS=$'\t' read -r t e c st u q; do
+          [[ -n "$t" ]] || continue
+          printf '%-18s %-26s %-24s %-16s %s/%s\n' "$t" "$e" "$c" "$st" "$(format_bytes "$u")" "$( ((q > 0)) && format_bytes "$q" || printf unlimited )"
+        done < <(jq -r '.[] | [.tag, .email, .credential, .status, (.usedBytes|tostring), (.quotaBytes|tostring)] | @tsv' <<<"$rows")
+        echo
+      fi
+      ;;
+    add)
+      local tag="${1:-}" email="" cred="" flow="" quota="-" expire="-"
+      [[ -n "$tag" && "$tag" != -* ]] || { err "用法：xraym user add <tag> [options]"; return 2; }
+      shift
+      while (($#)); do
+        arg="$1"
+        case "$arg" in
+          --email) email="${2:-}"; shift 2 ;;
+          --credential) cred="${2:-}"; shift 2 ;;
+          --flow) flow="${2:-}"; shift 2 ;;
+          --quota) quota="${2:-}"; shift 2 ;;
+          --expire) expire="${2:-}"; shift 2 ;;
+          --yes|-y) assume_yes=1; shift ;;
+          --json) json_mode=1; shift ;;
+          *) err "未知参数：$arg"; return 2 ;;
+        esac
+      done
+
+      local file protocol count method next_json
+      file="$(find_inbound_file "$tag" || true)"
+      [[ -n "$file" && "$file" == "$CONF_DIR/"10_inbound_*.json ]] || {
+        err "未找到可修改的受管入站：$tag"
+        return 1
+      }
+      protocol="$(jq -r '.inbounds[0].protocol // empty' "$file")"
+      case "$protocol" in
+        vless|vmess|trojan|shadowsocks|hysteria|socks|http) ;;
+        *) err "$protocol 入站不支持 CLI 添加用户。"; return 1 ;;
+      esac
+      count="$(jq -r '(.inbounds[0].settings.users // []) | length' "$file")"
+      if [[ "$protocol" == "shadowsocks" ]]; then
+        method="$(jq -r '.inbounds[0].settings.method // empty' "$file")"
+        if [[ "$method" == 2022-* && "$method" != 2022-blake3-aes-128-gcm && "$method" != 2022-blake3-aes-256-gcm ]]; then
+          err "$method 仅支持单用户模式。"
+          return 1
+        fi
+        if (( count == 0 && assume_yes == 0 )); then
+          err "从 Shadowsocks 单用户切换到多用户会使原链接失效，请添加 --yes 确认。"
+          return 1
+        fi
+      fi
+      if [[ -z "$email" ]]; then
+        if [[ "$protocol" == "socks" || "$protocol" == "http" ]]; then
+          email="user$((count + 1))"
+        else
+          email="${tag}-user$((count + 1))@xray.local"
+        fi
+      fi
+      if user_record_exists "$tag" "$email"; then
+        err "用户已存在（启用或已禁用）：$tag/$email"
+        return 1
+      fi
+      if [[ -z "$cred" ]]; then
+        case "$protocol" in
+          vless|vmess) cred="$(generate_uuid)" ;;
+          shadowsocks) cred="$(generate_shadowsocks_user_secret "$method")" ;;
+          *) cred="$(random_secret)" ;;
+        esac
+      fi
+      case "$protocol" in
+        vless)
+          [[ -n "$flow" ]] || flow="$(jq -r '.inbounds[0].settings.users[0].flow // .inbounds[0].settings.flow // ""' "$file")"
+          next_json="$(jq -c --arg id "$cred" --arg email "$email" --arg flow "$flow" \
+            '.inbounds[0].settings.users = ((.inbounds[0].settings.users // []) + [{id:$id,level:0,email:$email,flow:$flow}])' "$file")"
+          ;;
+        vmess)
+          next_json="$(jq -c --arg id "$cred" --arg email "$email" \
+            '.inbounds[0].settings.users = ((.inbounds[0].settings.users // []) + [{id:$id,level:0,email:$email}])' "$file")"
+          ;;
+        trojan)
+          next_json="$(jq -c --arg password "$cred" --arg email "$email" \
+            '.inbounds[0].settings.users = ((.inbounds[0].settings.users // []) + [{password:$password,level:0,email:$email}])' "$file")"
+          ;;
+        hysteria)
+          next_json="$(jq -c --arg auth "$cred" --arg email "$email" \
+            '.inbounds[0].settings.users = ((.inbounds[0].settings.users // []) + [{auth:$auth,level:0,email:$email}])' "$file")"
+          ;;
+        shadowsocks)
+          if [[ "$method" == 2022-* ]]; then
+            next_json="$(jq -c --arg password "$cred" --arg email "$email" \
+              '.inbounds[0].settings.users = ((.inbounds[0].settings.users // []) + [{password:$password,level:0,email:$email}])' "$file")"
+          else
+            next_json="$(jq -c --arg method "$method" --arg password "$cred" --arg email "$email" \
+              '.inbounds[0].settings.users = ((.inbounds[0].settings.users // []) + [{method:$method,password:$password,level:0,email:$email}])' "$file")"
+          fi
+          ;;
+        socks|http)
+          next_json="$(jq -c --arg user "$email" --arg pass "$cred" '
+            .inbounds[0].settings.users = ((.inbounds[0].settings.users // []) + [{user:$user,pass:$pass}]) |
+            (if .inbounds[0].protocol == "socks" then .inbounds[0].settings.auth = "password" else . end)
+          ' "$file")"
+          ;;
+      esac
+
+      {
+        safe_write_config_file "$(basename "$file")" "$next_json" "已向入站 $tag 添加用户：$email" || return 1
+        if [[ "$quota" != "-" || "$expire" != "-" ]]; then
+          set_user_limit "$tag" "$email" "$quota" "$expire" || return 1
+        fi
+      } >&2
+
+      if (( json_mode )); then
+        jq -n --arg tag "$tag" --arg protocol "$protocol" --arg email "$email" --arg flow "$flow" \
+          '{action:"add", tag:$tag, protocol:$protocol, email:$email, flow:$flow}'
+      fi
+      ;;
+    remove)
+      local tag="${1:-}" email="${2:-}" file protocol count limits key next_json next_limits
+      [[ -n "$tag" && -n "$email" && "$tag" != -* && "$email" != -* ]] || {
+        err "用法：xraym user remove <tag> <email> [--yes] [--json]"
+        return 2
+      }
+      shift 2
+      while (($#)); do
+        arg="$1"
+        case "$arg" in
+          --yes|-y) assume_yes=1; shift ;;
+          --json) json_mode=1; shift ;;
+          *) err "未知参数：$arg"; return 2 ;;
+        esac
+      done
+      file="$(find_inbound_file "$tag" || true)"
+      [[ -n "$file" && "$file" == "$CONF_DIR/"10_inbound_*.json ]] || { err "未找到受管入站：$tag"; return 1; }
+      protocol="$(jq -r '.inbounds[0].protocol // empty' "$file")"
+      limits="$(user_limits_read_json)" || return 1
+      key="$(user_limit_key "$tag" "$email")"
+
+      if find_active_inbound_user_json "$file" "$email" >/dev/null 2>&1; then
+        count="$(jq -r '(.inbounds[0].settings.users // []) | length' "$file")"
+        if [[ "$protocol" != "shadowsocks" ]] && (( count <= 1 )); then
+          err "拒绝删除最后一个用户；请先添加替代用户或删除入站。"
+          return 1
+        fi
+        if [[ "$protocol" == "shadowsocks" ]] && (( count == 1 && assume_yes == 0 )); then
+          err "删除最后一个用户将恢复 Shadowsocks 单用户模式，请添加 --yes 确认。"
+          return 1
+        fi
+        next_json="$(jq -c --arg label "$email" '
+          .inbounds[0].settings.users |= map(select((.email // .user // "") != $label)) |
+          if .inbounds[0].protocol == "shadowsocks" and ((.inbounds[0].settings.users // []) | length) == 0
+          then del(.inbounds[0].settings.users) else . end
+        ' "$file")"
+        { safe_write_config_file "$(basename "$file")" "$next_json" "已删除入站 $tag 用户：$email" || return 1; } >&2
+      elif ! jq -e --arg key "$key" '.users[$key] != null' <<<"$limits" >/dev/null 2>&1; then
+        err "未在入站 $tag 找到用户：$email"
+        return 1
+      fi
+
+      if jq -e --arg key "$key" '.users[$key] != null' <<<"$limits" >/dev/null 2>&1; then
+        next_limits="$(jq -c --arg key "$key" 'del(.users[$key])' <<<"$limits")"
+        user_limits_write_json "$next_limits" || return 1
+      fi
+      if (( json_mode )); then
+        jq -n --arg tag "$tag" --arg email "$email" '{action:"remove", tag:$tag, email:$email}'
+      else
+        ok "已移除用户记录：$tag/$email"
+      fi
+      ;;
+    disable)
+      local tag="${1:-}" email="${2:-}" reason="manual"
+      [[ -n "$tag" && -n "$email" && "$tag" != -* && "$email" != -* ]] || {
+        err "用法：xraym user disable <tag> <email> [--reason <reason>] [--json]"
+        return 2
+      }
+      shift 2
+      while (($#)); do
+        arg="$1"
+        case "$arg" in
+          --reason) reason="${2:-manual}"; shift 2 ;;
+          --json) json_mode=1; shift ;;
+          *) err "未知参数：$arg"; return 2 ;;
+        esac
+      done
+      { disable_inbound_user_by_label "$tag" "$email" "$reason" || return 1; } >&2
+      if (( json_mode )); then
+        jq -n --arg tag "$tag" --arg email "$email" --arg reason "$reason" \
+          '{action:"disable", tag:$tag, email:$email, reason:$reason}'
+      fi
+      ;;
+    enable)
+      local tag="${1:-}" email="${2:-}" reset_usage=0 expire=""
+      [[ -n "$tag" && -n "$email" && "$tag" != -* && "$email" != -* ]] || {
+        err "用法：xraym user enable <tag> <email> [--reset-usage] [--expire <date|+Nd>] [--json]"
+        return 2
+      }
+      shift 2
+      while (($#)); do
+        arg="$1"
+        case "$arg" in
+          --reset-usage) reset_usage=1; shift ;;
+          --expire) expire="${2:-}"; shift 2 ;;
+          --json) json_mode=1; shift ;;
+          *) err "未知参数：$arg"; return 2 ;;
+        esac
+      done
+      { enable_inbound_user_by_label "$tag" "$email" "$reset_usage" "$expire" || return 1; } >&2
+      if (( json_mode )); then
+        jq -n --arg tag "$tag" --arg email "$email" --argjson reset "$([[ "$reset_usage" == "1" ]] && printf true || printf false)" \
+          '{action:"enable", tag:$tag, email:$email, resetUsage:$reset}'
+      fi
+      ;;
+    limit)
+      local tag="${1:-}" email="${2:-}" quota="-" expire="-" reset_usage=0
+      [[ -n "$tag" && -n "$email" && "$tag" != -* && "$email" != -* ]] || {
+        err "用法：xraym user limit <tag> <email> [--quota <size|0|none>] [--expire <date|+Nd|none>] [--reset-usage] [--json]"
+        return 2
+      }
+      shift 2
+      while (($#)); do
+        arg="$1"
+        case "$arg" in
+          --quota) quota="${2:-}"; shift 2 ;;
+          --expire) expire="${2:-}"; shift 2 ;;
+          --reset-usage) reset_usage=1; shift ;;
+          --json) json_mode=1; shift ;;
+          *) err "未知参数：$arg"; return 2 ;;
+        esac
+      done
+      {
+        if [[ "$quota" != "-" || "$expire" != "-" ]]; then
+          set_user_limit "$tag" "$email" "$quota" "$expire" || return 1
+        fi
+        if (( reset_usage == 1 )); then
+          reset_user_traffic "$tag" "$email" || return 1
+        fi
+      } >&2
+      if (( json_mode )); then
+        local key
+        key="$(user_limit_key "$tag" "$email")"
+        user_limits_read_json | jq --arg key "$key" '.users[$key]'
+      fi
+      ;;
+    *)
+      err "未知 user 子命令：$sub"
+      return 2
+      ;;
+  esac
+}
+
+cli_stats() {
+  local sub="${1:-show}" json_mode=0 arg
+  case "$sub" in
+    --sync) sub="sync"; shift ;;
+    --enforce) sub="enforce"; shift ;;
+    --*) sub="show" ;;
+    enable|disable|sync|enforce|schedule|show) shift ;;
+    *) err "未知 stats 子命令：$sub"; return 2 ;;
+  esac
+
+  case "$sub" in
+    show)
+      while (($#)); do
+        arg="$1"
+        case "$arg" in
+          --json) json_mode=1; shift ;;
+          *) err "未知参数：$arg"; return 2 ;;
+        esac
+      done
+      if (( json_mode )); then
+        local summary="{}" limits raw
+        if stats_api_enabled; then
+          raw="$(stats_query_raw_json 2>/dev/null || true)"
+          [[ -z "$raw" ]] || summary="$(stats_parse_summary_json "$raw" 2>/dev/null || printf '{}')"
+        fi
+        limits="$(user_limits_read_json)" || return 1
+        jq -n \
+          --argjson enabled "$(stats_api_enabled && printf true || printf false)" \
+          --arg listen "$(stats_api_listen_addr)" \
+          --argjson live "$summary" \
+          --argjson limits "$limits" '
+          {statsApi:{enabled:$enabled, listen:$listen}, live:$live, limits:$limits}
+        '
+      else
+        show_traffic_stats_table
+      fi
+      ;;
+    enable)
+      local port="10085"
+      while (($#)); do
+        arg="$1"
+        case "$arg" in
+          --port) port="${2:-}"; shift 2 ;;
+          --json) json_mode=1; shift ;;
+          *) err "未知参数：$arg"; return 2 ;;
+        esac
+      done
+      { enable_stats_api "$port" || return 1; } >&2
+      if (( json_mode )); then
+        jq -n --arg listen "$(stats_api_listen_addr)" '{action:"enable", enabled:true, listen:$listen}'
+      fi
+      ;;
+    disable)
+      while (($#)); do
+        arg="$1"
+        case "$arg" in
+          --json) json_mode=1; shift ;;
+          *) err "未知参数：$arg"; return 2 ;;
+        esac
+      done
+      { disable_stats_api || return 1; } >&2
+      if (( json_mode )); then
+        jq -n '{action:"disable", enabled:false}'
+      fi
+      ;;
+    sync)
+      while (($#)); do
+        arg="$1"
+        case "$arg" in
+          --json) json_mode=1; shift ;;
+          *) err "未知参数：$arg"; return 2 ;;
+        esac
+      done
+      { sync_traffic_stats || return 1; } >&2
+      if (( json_mode )); then
+        user_limits_read_json | jq '{action:"sync", updatedAt:.updatedAt, userCount:(.users|length), users:.users}'
+      else
+        ok "已完成 Stats API 流量同步。"
+      fi
+      ;;
+    enforce)
+      local dry_run=0
+      while (($#)); do
+        arg="$1"
+        case "$arg" in
+          --dry-run) dry_run=1; shift ;;
+          --json) json_mode=1; shift ;;
+          *) err "未知参数：$arg"; return 2 ;;
+        esac
+      done
+      { enforce_user_limits "$dry_run" || return 1; } >&2
+      if (( json_mode )); then
+        jq . <<<"$ENFORCE_RESULT_JSON"
+      fi
+      ;;
+    schedule)
+      local act="${1:-status}" interval="5"
+      [[ "$act" == -* ]] && act="status" || shift || true
+      while (($#)); do
+        arg="$1"
+        case "$arg" in
+          --interval) interval="${2:-}"; shift 2 ;;
+          --json) json_mode=1; shift ;;
+          *) err "未知参数：$arg"; return 2 ;;
+        esac
+      done
+      case "$act" in
+        install)
+          { install_quota_schedule "$interval" || return 1; } >&2
+          if (( json_mode )); then
+            jq -n --argjson interval "$interval" '{action:"install", intervalMinutes:$interval}'
+          fi
+          ;;
+        remove)
+          { remove_quota_schedule || return 1; } >&2
+          if (( json_mode )); then
+            jq -n '{action:"remove", removed:true}'
+          fi
+          ;;
+        status)
+          if (( json_mode )); then
+            jq -n \
+              --arg timer "$( [[ -f "$(quota_systemd_timer_file)" ]] && quota_systemd_timer_file )" \
+              --arg cron "$( [[ -f "$(quota_cron_file)" ]] && quota_cron_file )" \
+              --arg alpine "$( [[ -f "$(quota_alpine_cron_file)" ]] && quota_alpine_cron_file )" \
+              '{systemdTimer:$timer, cronFile:$cron, alpineCronFile:$alpine}'
+          else
+            quota_schedule_status
+          fi
+          ;;
+        *)
+          err "未知 stats schedule 操作：$act"
+          return 2
+          ;;
+      esac
+      ;;
+  esac
+}
+
+cli_link() {
+  local tag="" user_arg="" host="" remark="" all_users=0 json_mode=0 arg
+  if [[ $# -gt 0 && "${1:-}" != -* ]]; then
+    tag="$1"
+    shift
+  fi
+  while (($#)); do
+    arg="$1"
+    case "$arg" in
+      --user) user_arg="${2:-}"; shift 2 ;;
+      --host) host="${2:-}"; shift 2 ;;
+      --remark) remark="${2:-}"; shift 2 ;;
+      --all) all_users=1; shift ;;
+      --json) json_mode=1; shift ;;
+      *) err "未知参数：$arg"; return 2 ;;
+    esac
+  done
+
+  if (( all_users == 0 )) && [[ -n "$tag" && -n "$remark" ]]; then
+    local file protocol host_resolved idx count i label
+    file="$(find_inbound_file "$tag" || true)"
+    [[ -n "$file" && "$file" == "$CONF_DIR/"10_inbound_*.json ]] || { err "未找到受管入站：$tag"; return 1; }
+    protocol="$(jq -r '.inbounds[0].protocol // empty' "$file")"
+    host_resolved="$(subscription_resolve_host "$file" "$host")" || return 1
+    count="$(jq -r '(.inbounds[0].settings.users // []) | length' "$file")"
+    if [[ "$protocol" == "shadowsocks" ]] && (( count == 0 )); then
+      idx=0
+    elif [[ "$user_arg" =~ ^[0-9]+$ ]]; then
+      idx="$user_arg"
+    elif [[ -n "$user_arg" ]]; then
+      idx=""
+      for ((i = 1; i <= count; i++)); do
+        label="$(jq -r --argjson k "$((i - 1))" '.inbounds[0].settings.users[$k] | (.email // .user // "")' "$file")"
+        if [[ "$label" == "$user_arg" ]]; then
+          idx="$i"
+          break
+        fi
+      done
+      [[ -n "$idx" ]] || { err "未找到用户：$user_arg"; return 1; }
+    else
+      idx=1
+    fi
+    build_share_link "$file" "$idx" "$host_resolved" "$remark" || return 1
+    if (( json_mode )); then
+      jq -n --arg tag "$tag" --arg remark "$remark" --arg link "$SHARE_LINK" \
+        '[{tag:$tag, remark:$remark, link:$link}]'
+    else
+      printf '%s\n' "$SHARE_LINK"
+    fi
+    return 0
+  fi
+
+  local entries_json
+  entries_json="$(subscription_collect_entries_json "$host" "$tag" "$user_arg")" || return 1
+  if (( json_mode )); then
+    jq '[.[] | {tag, protocol, label, remark, link}]' <<<"$entries_json"
+  else
+    jq -r '.[].link' <<<"$entries_json"
+  fi
+}
+
+cli_sub() {
+  local sub="${1:-export}" format="base64" host="" tag="" user="" output="" arg
+  [[ "$sub" == "export" ]] || { err "用法：xraym sub export --format <base64|sing-box|mihomo> ..."; return 2; }
+  shift || true
+  while (($#)); do
+    arg="$1"
+    case "$arg" in
+      --format) format="${2:-}"; shift 2 ;;
+      --host) host="${2:-}"; shift 2 ;;
+      --tag) tag="${2:-}"; shift 2 ;;
+      --user) user="${2:-}"; shift 2 ;;
+      --output) output="${2:-}"; shift 2 ;;
+      *) err "未知参数：$arg"; return 2 ;;
+    esac
+  done
+  export_subscription "$format" "$host" "$tag" "$user" "$output"
+}
+
+cli_backup() {
+  local sub="${1:-list}" keep="" json_mode=0 arg
+  if [[ "$sub" == -* ]]; then
+    sub="list"
+  else
+    shift || true
+  fi
+  case "$sub" in
+    create)
+      while (($#)); do
+        arg="$1"
+        case "$arg" in
+          --json) json_mode=1; shift ;;
+          *) err "未知参数：$arg"; return 2 ;;
+        esac
+      done
+      local created
+      created="$(backup_now)" || return 1
+      if (( json_mode )); then
+        jq -n --arg file "$created" '{action:"create", file:$file}'
+      else
+        ok "已创建备份：$created"
+      fi
+      ;;
+    list)
+      while (($#)); do
+        arg="$1"
+        case "$arg" in
+          --json) json_mode=1; shift ;;
+          *) err "未知参数：$arg"; return 2 ;;
+        esac
+      done
+      if (( json_mode )); then
+        local lim f items='[]'
+        lim="$(backup_retention_limit)"
+        while IFS= read -r f; do
+          [[ -n "$f" ]] || continue
+          items="$(jq -c --arg path "$f" --arg name "$(basename "$f")" '. + [{name:$name, path:$path}]' <<<"$items")"
+        done < <(list_config_backups_newest_first)
+        jq -n --argjson retention "$lim" --argjson backups "$items" \
+          '{retentionLimit:$retention, count:($backups|length), backups:$backups}'
+      else
+        list_backups_summary
+      fi
+      ;;
+    prune)
+      while (($#)); do
+        arg="$1"
+        case "$arg" in
+          --keep) keep="${2:-}"; shift 2 ;;
+          --json) json_mode=1; shift ;;
+          *) err "未知参数：$arg"; return 2 ;;
+        esac
+      done
+      [[ -n "$keep" ]] || keep="$(backup_retention_limit)"
+      [[ "$keep" =~ ^[0-9]+$ ]] || { err "--keep 必须是非负整数：$keep"; return 2; }
+      { prune_old_backups "$keep" || return 1; } >&2
+      if (( json_mode )); then
+        jq -n --argjson keep "$keep" '{action:"prune", keep:$keep}'
+      fi
+      ;;
+    *)
+      err "未知 backup 子命令：$sub"
+      return 2
+      ;;
+  esac
+}
+
+cli_dispatch() {
+  local cmd="${1:-}" sub="" needs_lock=0
+  [[ -n "$cmd" ]] || { cli_usage; return 2; }
+  shift
+  sub="${1:-}"
+
+  case "$cmd" in
+    help|--help|-h)
+      cli_usage
+      return 0
+      ;;
+    status)
+      needs_lock=0
+      ;;
+    inbound|link|sub)
+      needs_lock=0
+      ;;
+    user)
+      case "$sub" in
+        add|remove|disable|enable|limit) needs_lock=1 ;;
+        *) needs_lock=0 ;;
+      esac
+      ;;
+    stats)
+      case "$sub" in
+        enable|disable|sync|enforce|--sync|--enforce|schedule) needs_lock=1 ;;
+        *) needs_lock=0 ;;
+      esac
+      if [[ "$sub" == "schedule" && "${2:-status}" != "install" && "${2:-status}" != "remove" ]]; then
+        needs_lock=0
+      fi
+      ;;
+    backup)
+      case "$sub" in
+        create|prune) needs_lock=1 ;;
+        *) needs_lock=0 ;;
+      esac
+      ;;
+    *)
+      err "未知命令：$cmd"
+      cli_usage >&2
+      return 2
+      ;;
+  esac
+
+  if (( needs_lock == 1 )) && [[ "${XRAY_MANAGER_CLI_SKIP_LOCK:-0}" != "1" ]]; then
+    with_manager_lock "CLI:${cmd}" "cli_${cmd}" "$@"
+  else
+    "cli_${cmd}" "$@"
+  fi
+}
+
 system_info() {
   echo "Script       : $SCRIPT_VERSION"
   echo "OS           : $OS_ID ${OS_LIKE:+($OS_LIKE)}"
@@ -9282,6 +11791,7 @@ inbound_management_menu() {
     echo "7) 删除入站"
     echo "8) 查看入站原始 JSON"
     echo "9) 入站健康诊断"
+    echo "10) 订阅导出（Base64 / sing-box / mihomo）"
     echo "配置目录：$CONF_DIR"
     echo "0) 返回"
     local c
@@ -9296,6 +11806,7 @@ inbound_management_menu() {
       7) delete_inbound; pause ;;
       8) show_inbound_raw_config; pause ;;
       9) diagnose_inbound || true; pause ;;
+      10) subscription_export_menu || true; pause ;;
       0) return ;;
     esac
   done
@@ -9395,6 +11906,8 @@ main_menu() {
     echo "15) 系统信息"
     echo "16) 更新 Xray Manager 脚本"
     echo "17) 卸载 Xray / Xray Manager"
+    echo "18) 流量统计 / 用户配额与到期"
+    echo "19) 订阅导出（Base64 / sing-box / mihomo）"
     echo "0) 退出"
     echo "=================================================="
 
@@ -9418,6 +11931,8 @@ main_menu() {
       15) system_info; pause ;;
       16) update_manager_script; pause ;;
       17) uninstall_manager_script || true; pause ;;
+      18) with_manager_lock "流量与配额管理" traffic_quota_menu || { pause; continue; } ;;
+      19) with_manager_lock "订阅导出" subscription_export_menu || true; pause ;;
       0) echo "Bye."; exit 0 ;;
       *) warn "无效选择。"; sleep 1 ;;
     esac
@@ -9425,6 +11940,12 @@ main_menu() {
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  case "${1:-}" in
+    help|--help|-h)
+      cli_usage
+      exit 0
+      ;;
+  esac
   require_root
   case "${1:-}" in
     --install-dependencies)
@@ -9433,6 +11954,15 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
       load_network_state
       pkg_install_base
       ok "Xray Manager 基础依赖已安装。"
+      ;;
+    status|inbound|user|stats|link|sub|backup)
+      detect_platform
+      load_network_state
+      {
+        ensure_runtime_dependencies
+        ensure_layout
+      } >&2
+      cli_dispatch "$@"
       ;;
     "")
       detect_platform
