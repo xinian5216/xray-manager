@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.9.1 / Core v1.9.1 - 2026-12-01
+
+### Added
+- 备份保留策略与手动清理：新增 `DEFAULT_BACKUP_RETENTION=30`、`${STATE_DIR}/backup_retention` 与 `prune_old_backups`，每次 `backup_now` 后按上限自动保留最新配置备份（`0` 表示不限制），始终保护 `pre-migration-*` 与 `xray-core-*` 目录；`备份 / 恢复` 菜单新增“清理旧备份”和“设置自动保留数量”。
+- 日志轮转与交互式日志管理：`install_or_repair_xray` 与日志菜单支持配置 `/etc/logrotate.d/xray-manager`（`daily`、`rotate 7`、`maxsize 20M`、`copytruncate`）或 Alpine/OpenRC `/etc/periodic/daily/xray-manager-logrotate`；升级原 `show_logs` 为 `log_menu`，支持切换 `loglevel`、开关 `access.log`（`none` / 开启）、关键字过滤及 Ctrl-C 安全退出的实时跟踪。
+- 路由私有地址拦截与入站诊断检查：新增 `has_private_ip_block_rule` 与 `add_block_preset "private"`（`block-private` 置顶拦截 `geoip:private -> block`，同时保持 `manager-default` 在末尾）；`routing_menu` 首次初始化时默认提示启用并提供一键开启入口；`diagnose_inbound` 检测非转发入站是否拦截私有/本机地址。
+- TLS 证书管理子菜单与 Cloudflare DNS-01：`certificate_menu` 升级为完整子菜单，支持列出受管证书（域名、剩余天数、状态与引用入站）、手动续期（单证书或 `acme.sh --cron`）、引用检查保护的安全删除；`tls_certificate_wizard` 新增 Cloudflare DNS-01（`--dns dns_cf`，无需 80 端口，支持泛域名，修复 `acme.sh` 安装时的 `dnsapi/` 工作目录问题）。
+- 新增回归测试 `tests/ops-hardening.sh`，并扩展 `tests/backup-restore.sh`、`tests/inbound-management.sh` 与 `tests/smoke-configs.sh`。
+
+### Changed
+- `backup_menu` 查看备份改为按时间倒序展示配置备份与受保护快照，不再直接依赖 `ls` 输出。
+- `service_menu` 与 `main_menu` 更新日志管理与 TLS 证书子菜单入口，返回主菜单时不再重复暂停。
+
 ## v1.9.0 / Core v1.9.0 - 2026-09-19
 
 ### Added

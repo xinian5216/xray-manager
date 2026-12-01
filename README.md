@@ -2,7 +2,7 @@
 
 用于 Linux 环境下安装、配置、更新和管理 Xray-core 的交互式管理工具。
 
-> 当前项目版本：**v1.9.0** · Core：**v1.9.0**
+> 当前项目版本：**v1.9.1** · Core：**v1.9.1**
 
 Xray-core Linux installation, configuration, update and service management tool.
 
@@ -21,14 +21,14 @@ Xray-core Linux installation, configuration, update and service management tool.
 - WireGuard 双端密钥生成、独立客户端地址、完整 `.conf` 配置导出与手机扫码
 - Freedom IPv4/IPv6、SOCKS5、HTTP、Shadowsocks、WireGuard/WARP 出站管理及标准 `.conf` 导入
 - GeoSite、GeoIP、CIDR、入站、IPv4/IPv6 与常用服务路由分流
-- 路由规则查看、删除、优先级调整、默认出口与自定义 RuleObject
+- 路由规则查看、删除、优先级调整、私有地址拦截（`geoip:private → block`）、默认出口与自定义 RuleObject
 - TCP、UDP、TCP+UDP 端口转发，可选择公网/本机监听及指定出站
 - RAW、XHTTP、gRPC、WebSocket、HTTPUpgrade、mKCP
-- REALITY / TLS / 自定义 SNI 与 target
+- REALITY / TLS / 自定义 SNI 与 target，支持导入证书、HTTP-01 与 Cloudflare DNS-01（泛域名）、证书列表/续期/引用保护删除
 - REALITY 共享 CDN target 风险检测、随机化回落限速
-- 入站健康诊断：监听、服务、SS2022/WireGuard 密钥、NTP、关联路由、TLS 证书与 UFW
-- UFW、BBR、日志、配置测试、备份恢复
-- 备份内置版本清单与唯一文件名；恢复前拒绝危险归档，服务异常时自动切回原配置
+- 入站健康诊断：监听、服务、SS2022/WireGuard 密钥、NTP、关联路由、私有地址拦截、TLS 证书与 UFW
+- UFW、BBR、日志级别与轮转（logrotate / OpenRC cron）、配置测试、备份恢复
+- 备份内置版本清单与唯一文件名、可配置自动保留数量与旧备份清理；恢复前拒绝危险归档，服务异常时自动切回原配置
 - IPv6-only、NAT64 / DNS64、IPv6 可达下载代理
 - 单一在线来源：GitHub 仓库安装与自更新（公开仓库默认匿名访问，PAT 可选）
 - `XRAY_DOWNLOAD_PROXY` 支持 HTTP / HTTPS / SOCKS5 / SOCKS5H 下载代理

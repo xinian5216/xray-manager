@@ -355,14 +355,30 @@ CONF
   add_service_route_preset <<< $'3\ndirect-v4\n' >/dev/null
   set_default_outbound_route <<< $'direct-v4\n' >/dev/null
   add_ip_family_route "6" <<< $'\ndirect-v4\n' >/dev/null
+  add_block_preset "private" >/dev/null 2>&1
+  add_block_preset "private" >/dev/null 2>&1
 
   jq -e '
     .routing.domainStrategy == "IPIfNonMatch" and
-    .routing.rules[0].ruleTag == "domain-route" and
-    .routing.rules[1].ruleTag == "service-openai-domain" and
-    .routing.rules[2].ruleTag == "ipv6-route" and
+    .routing.rules[0].ruleTag == "block-private" and
+    .routing.rules[0].outboundTag == "block" and
+    .routing.rules[0].ip == ["geoip:private"] and
+    .routing.rules[1].ruleTag == "domain-route" and
+    .routing.rules[2].ruleTag == "service-openai-domain" and
+    .routing.rules[3].ruleTag == "ipv6-route" and
     .routing.rules[-1].ruleTag == "manager-default"
   ' "$ROUTING_FILE" >/dev/null
+  has_private_ip_block_rule
+
+  set_base_loglevel "error" >/dev/null
+  jq -e '.log.loglevel == "error"' "$BASE_FILE" >/dev/null
+  assert_config
+  toggle_base_access_log "off" >/dev/null
+  jq -e '.log.access == "none"' "$BASE_FILE" >/dev/null
+  assert_config
+  toggle_base_access_log "on" >/dev/null
+  jq -e --arg path "$LOG_DIR/access.log" '.log.access == $path' "$BASE_FILE" >/dev/null
+  assert_config
 
   add_tunnel <<< $'game-forward\n1\n25565\n3\nexample.com\n25565\ndirect-v4\n' >/dev/null
   jq -e '

@@ -14,7 +14,7 @@ set -Eeuo pipefail
 IFS=$'\n\t'
 umask 027
 
-SCRIPT_VERSION="1.9.0"
+SCRIPT_VERSION="1.9.1"
 XRAY_BIN="/usr/local/bin/xray"
 XRAY_ROOT="/usr/local/etc/xray"
 CONF_DIR="${XRAY_ROOT}/conf.d"
@@ -23,6 +23,7 @@ ASSET_DIR="/usr/local/share/xray"
 LOG_DIR="/var/log/xray"
 STATE_DIR="/etc/xray-manager"
 BACKUP_DIR="${STATE_DIR}/backups"
+DEFAULT_BACKUP_RETENTION=30
 BASE_FILE="${CONF_DIR}/00_base.json"
 ROUTING_FILE="${CONF_DIR}/30_routing.json"
 DOWNLOAD_PROXY_FILE="${STATE_DIR}/download_proxy"
@@ -31,6 +32,9 @@ DOWNLOAD_PROXY="${XRAY_DOWNLOAD_PROXY:-}"
 CONFIG_MIGRATION_STATE_FILE="${XRAY_MANAGER_CONFIG_MIGRATION_STATE_FILE:-${STATE_DIR}/config_migration.state}"
 SYSTEMD_MANAGER_DROPIN="${XRAY_MANAGER_SYSTEMD_DROPIN:-/etc/systemd/system/xray.service.d/20-xray-manager-offline.conf}"
 LOCK_DIR="${XRAY_MANAGER_LOCK_DIR:-/run/xray-manager.lock}"
+LOGROTATE_FILE="${XRAY_MANAGER_LOGROTATE_FILE:-/etc/logrotate.d/xray-manager}"
+CRON_LOGROTATE_FILE="${XRAY_MANAGER_CRON_LOGROTATE_FILE:-/etc/periodic/daily/xray-manager-logrotate}"
+ACME_BIN="${XRAY_MANAGER_ACME_BIN:-/root/.acme.sh/acme.sh}"
 MANAGER_LOCK_HELD=0
 
 OFFICIAL_INSTALLER="https://github.com/XTLS/Xray-install/raw/main/install-release.sh"
@@ -1482,6 +1486,8 @@ install_or_repair_xray() {
       fi
       systemctl daemon-reload
       systemctl enable xray >/dev/null 2>&1 || true
+      ensure_layout
+      configure_logrotate || warn "日志轮转配置未完成，可稍后在服务与日志菜单中配置。"
       install_manager_command
       xray_print_update_summary "$current" "$target" "$prerelease"
       return 0
@@ -1500,6 +1506,8 @@ install_or_repair_xray() {
         rm -rf "$tmp"
         return 1
       fi
+      ensure_layout
+      configure_logrotate || warn "日志轮转配置未完成，可稍后在服务与日志菜单中配置。"
       install_manager_command
       xray_print_update_summary "$current" "$target" "$prerelease"
       return 0
@@ -1514,6 +1522,7 @@ install_or_repair_xray() {
   fi
 
   ensure_layout
+  configure_logrotate || warn "日志轮转配置未完成，可稍后在服务与日志菜单中配置。"
 
   if test_config; then
     service_restart
@@ -1590,23 +1599,68 @@ service_status() {
 }
 
 show_logs() {
-  echo
-  echo "1) 最近 80 行 systemd/OpenRC 服务日志"
-  echo "2) Xray error.log"
-  echo "3) Xray access.log"
-  local c
-  read -r -p "请选择: " c || true
-  case "$c" in
-    1)
-      if [[ "$INIT_SYS" == "systemd" ]]; then
-        journalctl -u xray --no-pager -n 80
-      else
-        tail -n 80 "$LOG_DIR/error.log" 2>/dev/null || true
+  log_menu
+}
+
+backup_retention_file() {
+  printf '%s/backup_retention' "$STATE_DIR"
+}
+
+backup_retention_limit() {
+  local f val
+  f="$(backup_retention_file)"
+  if [[ -r "$f" ]]; then
+    val="$(tr -d '[:space:]' <"$f" 2>/dev/null || true)"
+    if [[ "$val" =~ ^[0-9]+$ ]] && (( val >= 0 && val <= 1000 )); then
+      printf '%s' "$val"
+      return 0
+    fi
+  fi
+  printf '%s' "$DEFAULT_BACKUP_RETENTION"
+}
+
+list_config_backups_newest_first() {
+  local -a entries=()
+  local f mtime
+  [[ -d "$BACKUP_DIR" ]] || return 0
+  shopt -s nullglob
+  for f in "$BACKUP_DIR"/xray-config-*.tar.gz; do
+    [[ -f "$f" && ! -L "$f" ]] || continue
+    mtime="$(stat -c '%.9Y' "$f" 2>/dev/null || true)"
+    [[ "$mtime" =~ ^[0-9]+(\.[0-9]+)?$ ]] || mtime="$(stat -c '%Y' "$f" 2>/dev/null || printf '0')"
+    entries+=("${mtime}"$'\t'"${f}")
+  done
+  shopt -u nullglob
+  (( ${#entries[@]} > 0 )) || return 0
+  printf '%s\n' "${entries[@]}" | LC_ALL=C sort -t$'\t' -k1,1nr -k2,2r | cut -f2-
+}
+
+prune_old_backups() {
+  local limit="${1:-}" protect="${2:-}"
+  local f kept=0 removed=0
+  [[ -n "$limit" ]] || limit="$(backup_retention_limit)"
+  [[ "$limit" =~ ^[0-9]+$ ]] || limit="$DEFAULT_BACKUP_RETENTION"
+  (( limit == 0 )) && return 0
+
+  while IFS= read -r f; do
+    [[ -n "$f" ]] || continue
+    if [[ -n "$protect" && "$f" == "$protect" ]]; then
+      kept=$((kept + 1))
+      continue
+    fi
+    if (( kept < limit )); then
+      kept=$((kept + 1))
+    else
+      if rm -f -- "$f"; then
+        removed=$((removed + 1))
       fi
-      ;;
-    2) tail -n 100 "$LOG_DIR/error.log" 2>/dev/null || true ;;
-    3) tail -n 100 "$LOG_DIR/access.log" 2>/dev/null || true ;;
-  esac
+    fi
+  done < <(list_config_backups_newest_first)
+
+  if (( removed > 0 )); then
+    info "已按保留策略清理 ${removed} 份旧配置备份（保留最近 ${limit} 份）。"
+  fi
+  return 0
 }
 
 backup_now() {
@@ -1660,6 +1714,7 @@ backup_now() {
   chmod 600 "$temp_file"
   mv "$temp_file" "$file"
   rm -rf "$stage"
+  prune_old_backups "$(backup_retention_limit)" "$file" || true
   printf '%s' "$file"
 }
 
@@ -1830,8 +1885,8 @@ install_socat_for_acme() {
 }
 
 install_pinned_acme_sh() {
-  local email="$1" tmp archive script actual
-  if [[ -x /root/.acme.sh/acme.sh ]]; then
+  local email="$1" tmp archive script actual acme_dir
+  if [[ -x "$ACME_BIN" ]]; then
     return 0
   fi
   info "下载固定版本 acme.sh ${ACME_PINNED_VERSION}（${ACME_PINNED_COMMIT:0:12}）..."
@@ -1842,7 +1897,7 @@ install_pinned_acme_sh() {
     -o "$archive"; then
     rm -rf "$tmp"
     err "无法下载固定版本的 acme.sh。"
-    warn "请先手动安装受信任的 /root/.acme.sh/acme.sh，再重新签发。"
+    warn "请先手动安装受信任的 ${ACME_BIN}，再重新签发。"
     return 1
   fi
   tar -tzf "$archive" >/dev/null || {
@@ -1864,46 +1919,16 @@ install_pinned_acme_sh() {
     warn "请预装受信任的 acme.sh，不要使用 curl | sh。"
     return 1
   fi
-  bash "$script" --install -m "$email"
+  ( cd "$tmp/acme.sh-${ACME_PINNED_COMMIT}" && bash ./acme.sh --install -m "$email" )
   rm -rf "$tmp"
-  [[ -x /root/.acme.sh/acme.sh ]]
+  acme_dir="$(dirname "$ACME_BIN")"
+  chmod 700 "$acme_dir" 2>/dev/null || true
+  [[ ! -f "$acme_dir/account.conf" ]] || chmod 600 "$acme_dir/account.conf" 2>/dev/null || true
+  [[ -x "$ACME_BIN" ]]
 }
 
-acme_issue_certificate() {
-  local tag="$1" domain email acme target reloadcmd
-  domain="$(ask_required "证书域名（需已解析到本机）")"
-  if [[ ! "$domain" =~ ^[A-Za-z0-9.-]+$ ]]; then
-    err "域名格式不安全。"
-    return 1
-  fi
-  email="$(ask_required "ACME 邮箱")"
-
-  if port_in_use 80; then
-    err "80/TCP 当前已被占用。acme.sh standalone HTTP-01 需要 80 端口空闲。"
-    warn '如果你正在运行 Nginx/Caddy，请改用“已有证书”方式，或自行使用 webroot/DNS 模式签发。'
-    return 1
-  fi
-
-  install_socat_for_acme || warn "未能自动安装 socat，acme.sh standalone 可能失败。"
-
-  if [[ ! -x /root/.acme.sh/acme.sh ]]; then
-    install_pinned_acme_sh "$email" || return 1
-  fi
-  acme="/root/.acme.sh/acme.sh"
-  [[ -x "$acme" ]] || { err "acme.sh 安装失败。"; return 1; }
-
-  ufw_allow_if_active 80 tcp
-
-  info "使用 Let's Encrypt standalone HTTP-01 签发..."
-  "$acme" --set-default-ca --server letsencrypt
-
-  local issue_args=(--issue --standalone -d "$domain" --server letsencrypt)
-  if [[ "$(default_public_listen)" == "::" ]]; then
-    issue_args+=(--listen-v6)
-    info "检测到 IPv6-only：ACME standalone 将显式监听 IPv6。"
-  fi
-  "$acme" "${issue_args[@]}"
-
+acme_install_managed_cert() {
+  local acme="$1" tag="$2" domain="$3" target reloadcmd
   target="$CERT_DIR/$(sanitize_tag "$tag")"
   mkdir -p "$target"
   MANAGED_CERT="$target/fullchain.pem"
@@ -1927,6 +1952,98 @@ acme_issue_certificate() {
   ok "证书已签发并部署：$domain"
 }
 
+acme_issue_certificate() {
+  local tag="$1" domain email acme
+  domain="$(ask_required "证书域名（需已解析到本机）")"
+  if [[ ! "$domain" =~ ^[A-Za-z0-9.-]+$ ]]; then
+    err "域名格式不安全。"
+    return 1
+  fi
+  email="$(ask_required "ACME 邮箱")"
+
+  if port_in_use 80; then
+    err "80/TCP 当前已被占用。acme.sh standalone HTTP-01 需要 80 端口空闲。"
+    warn '如果你正在运行 Nginx/Caddy，请改用“已有证书”或 Cloudflare DNS-01 方式签发。'
+    return 1
+  fi
+
+  install_socat_for_acme || warn "未能自动安装 socat，acme.sh standalone 可能失败。"
+
+  if [[ ! -x "$ACME_BIN" ]]; then
+    install_pinned_acme_sh "$email" || return 1
+  fi
+  acme="$ACME_BIN"
+  [[ -x "$acme" ]] || { err "acme.sh 安装失败。"; return 1; }
+
+  ufw_allow_if_active 80 tcp
+
+  info "使用 Let's Encrypt standalone HTTP-01 签发..."
+  "$acme" --set-default-ca --server letsencrypt
+
+  local issue_args=(--issue --standalone -d "$domain" --server letsencrypt)
+  if [[ "$(default_public_listen)" == "::" ]]; then
+    issue_args+=(--listen-v6)
+    info "检测到 IPv6-only：ACME standalone 将显式监听 IPv6。"
+  fi
+  "$acme" "${issue_args[@]}"
+  acme_install_managed_cert "$acme" "$tag" "$domain"
+}
+
+acme_issue_certificate_dns_cf() {
+  local tag="$1" domain email acme acme_dir cf_token="" cf_zone_id="" rc=0
+  local -a env_args=()
+
+  domain="$(ask_required "证书域名（支持普通域名或 *.example.com 泛域名）")"
+  if [[ "$domain" == *..* || "$domain" != *.* ]] ||
+     [[ ! "$domain" =~ ^(\*\.)?[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
+    err "域名格式不安全。"
+    return 1
+  fi
+  email="$(ask_required "ACME 邮箱")"
+
+  if [[ -n "${CF_Token:-}" ]] && confirm "检测到环境变量 CF_Token，使用当前环境变量中的 API Token？"; then
+    cf_token="$CF_Token"
+  else
+    read -r -s -p "Cloudflare API Token (Zone:DNS:Edit): " cf_token || true
+    echo
+  fi
+  [[ -n "$cf_token" ]] || { err "Cloudflare API Token 不能为空。"; return 1; }
+
+  read -r -p "Cloudflare Zone ID（可选，留空自动探测）: " cf_zone_id || true
+  [[ -n "$cf_zone_id" ]] || cf_zone_id="${CF_Zone_ID:-}"
+
+  if [[ ! -x "$ACME_BIN" ]]; then
+    install_pinned_acme_sh "$email" || { cf_token=""; cf_zone_id=""; return 1; }
+  fi
+  acme="$ACME_BIN"
+  [[ -x "$acme" ]] || { cf_token=""; cf_zone_id=""; err "acme.sh 安装失败。"; return 1; }
+  acme_dir="$(dirname "$acme")"
+  if [[ ! -f "$acme_dir/dnsapi/dns_cf.sh" ]]; then
+    cf_token=""; cf_zone_id=""
+    err "未找到 acme.sh Cloudflare DNS 插件：$acme_dir/dnsapi/dns_cf.sh"
+    return 1
+  fi
+
+  info "使用 Let's Encrypt + Cloudflare DNS-01 签发..."
+  "$acme" --set-default-ca --server letsencrypt || { cf_token=""; cf_zone_id=""; return 1; }
+
+  env_args=("CF_Token=$cf_token")
+  [[ -z "$cf_zone_id" ]] || env_args+=("CF_Zone_ID=$cf_zone_id")
+
+  if ! env "${env_args[@]}" "$acme" --issue --dns dns_cf -d "$domain" --server letsencrypt; then
+    rc=$?
+  fi
+  cf_token=""
+  cf_zone_id=""
+  env_args=()
+  chmod 700 "$acme_dir" 2>/dev/null || true
+  [[ ! -f "$acme_dir/account.conf" ]] || chmod 600 "$acme_dir/account.conf" 2>/dev/null || true
+  (( rc == 0 )) || return "$rc"
+
+  info "acme.sh 已将续期凭据保存在 root-only 的 ${acme_dir}/account.conf（600），未写入 Xray 配置或备份。"
+  acme_install_managed_cert "$acme" "$tag" "$domain"
+}
+
 tls_certificate_wizard() {
   local tag="$1" c
   MANAGED_CERT=""
@@ -1936,15 +2053,214 @@ tls_certificate_wizard() {
   echo
   echo "TLS 证书来源："
   echo "1) 使用已有证书（复制到受管目录）"
-  echo "2) acme.sh + Let's Encrypt 自动签发（80/TCP 必须空闲）"
+  echo "2) acme.sh + Let's Encrypt 自动签发（HTTP-01，80/TCP 必须空闲）"
+  echo "3) acme.sh + Let's Encrypt 自动签发（Cloudflare DNS-01，无需 80 端口，支持泛域名）"
   read -r -p "请选择 [1]: " c || true
   c="${c:-1}"
 
   case "$c" in
     1) copy_existing_certificate "$tag" ;;
     2) acme_issue_certificate "$tag" ;;
+    3) acme_issue_certificate_dns_cf "$tag" ;;
     *) err "无效选择。"; return 1 ;;
   esac
+}
+
+managed_cert_dirs() {
+  local d
+  [[ -d "$CERT_DIR" ]] || return 0
+  shopt -s nullglob
+  for d in "$CERT_DIR"/*; do
+    [[ -d "$d" && ! -L "$d" ]] || continue
+    printf '%s\n' "$d"
+  done | LC_ALL=C sort
+  shopt -u nullglob
+}
+
+cert_referencing_inbounds() {
+  local cert_dir="${1%/}"
+  local -a files=()
+  [[ -d "$CONF_DIR" ]] || return 0
+  shopt -s nullglob
+  files=("$CONF_DIR"/*.json)
+  shopt -u nullglob
+  (( ${#files[@]} > 0 )) || return 0
+  jq -r --arg dir "$cert_dir" '
+    .inbounds[]? |
+    select(
+      any(.streamSettings.tlsSettings.certificates[]?;
+        ((.certificateFile // "") | startswith($dir + "/")) or
+        ((.keyFile // "") | startswith($dir + "/")) or
+        (.certificateFile // "") == $dir or
+        (.keyFile // "") == $dir
+      )
+    ) | .tag // empty
+  ' "${files[@]}" 2>/dev/null | awk 'NF && !seen[$0]++ { out = (out ? out "," $0 : $0) } END { print out }'
+}
+
+cert_expiry_info() {
+  local cert="$1" domain="" enddate="" end_epoch="" now_epoch="" days="?" status="无法解析" san="" subj=""
+  if [[ ! -r "$cert" ]]; then
+    printf -- '-\t-\t不可读\n'
+    return 0
+  fi
+  if ! openssl x509 -noout -in "$cert" >/dev/null 2>&1; then
+    printf -- '-\t-\t无法解析\n'
+    return 0
+  fi
+  san="$(openssl x509 -noout -ext subjectAltName -in "$cert" 2>/dev/null | grep -oE 'DNS:[^, ]+' | head -n 1 | sed 's/^DNS://' || true)"
+  if [[ -n "$san" ]]; then
+    domain="$san"
+  else
+    subj="$(openssl x509 -noout -subject -in "$cert" 2>/dev/null || true)"
+    domain="$(printf '%s' "$subj" | sed -n 's/.*CN[[:space:]]*=[[:space:]]*\([^,/]*\).*/\1/p' | head -n 1 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)"
+  fi
+  [[ -n "$domain" ]] || domain="-"
+
+  enddate="$(openssl x509 -noout -enddate -in "$cert" 2>/dev/null | sed 's/^notAfter=//' || true)"
+  if [[ -n "$enddate" ]]; then
+    end_epoch="$(date -u -d "$enddate" +%s 2>/dev/null || true)"
+    now_epoch="$(date -u +%s 2>/dev/null || true)"
+    if [[ "$end_epoch" =~ ^[0-9]+$ && "$now_epoch" =~ ^[0-9]+$ ]]; then
+      days=$(( (end_epoch - now_epoch) / 86400 ))
+      if (( days < 0 )); then
+        status="已过期"
+      elif (( days <= 7 )); then
+        status="紧急"
+      elif (( days <= 30 )); then
+        status="即将到期"
+      else
+        status="正常"
+      fi
+      printf '%s\t%s\t%s\n' "$domain" "${days}d" "$status"
+      return 0
+    fi
+  fi
+
+  if ! openssl x509 -checkend 0 -noout -in "$cert" >/dev/null 2>&1; then
+    days="<0d"; status="已过期"
+  elif ! openssl x509 -checkend 604800 -noout -in "$cert" >/dev/null 2>&1; then
+    days="<=7d"; status="紧急"
+  elif ! openssl x509 -checkend 2592000 -noout -in "$cert" >/dev/null 2>&1; then
+    days="<=30d"; status="即将到期"
+  else
+    days=">30d"; status="正常"
+  fi
+  printf '%s\t%s\t%s\n' "$domain" "$days" "$status"
+}
+
+list_managed_certificates() {
+  local -a dirs=()
+  local d idx=0 name cert domain days status refs
+  while IFS= read -r d; do
+    [[ -n "$d" ]] && dirs+=("$d")
+  done < <(managed_cert_dirs)
+
+  echo
+  if (( ${#dirs[@]} == 0 )); then
+    echo "暂无受管 TLS 证书（目录：$CERT_DIR）。"
+    return 1
+  fi
+
+  printf "%-5s %-18s %-28s %-8s %-10s %s\n" "INDEX" "NAME" "DOMAIN" "REMAIN" "STATUS" "INBOUNDS"
+  printf "%-5s %-18s %-28s %-8s %-10s %s\n" "-----" "------------------" "----------------------------" "--------" "----------" "--------"
+  for d in "${dirs[@]}"; do
+    idx=$((idx + 1))
+    name="$(basename "$d")"
+    cert="$d/fullchain.pem"
+    IFS=$'\t' read -r domain days status <<<"$(cert_expiry_info "$cert")"
+    refs="$(cert_referencing_inbounds "$d")"
+    printf "%-5s %-18s %-28s %-8s %-10s %s\n" "$idx" "$name" "${domain:--}" "${days:--}" "${status:--}" "${refs:--}"
+  done
+  echo
+}
+
+select_managed_cert_dir() {
+  local prompt="$1" requested="${2:-}"
+  local -a dirs=()
+  local d choice idx
+  while IFS= read -r d; do
+    [[ -n "$d" ]] && dirs+=("$d")
+  done < <(managed_cert_dirs)
+  (( ${#dirs[@]} > 0 )) || { warn "暂无受管 TLS 证书。"; return 1; }
+
+  choice="$requested"
+  if [[ -z "$choice" ]]; then
+    list_managed_certificates || return 1
+    choice="$(ask_required "$prompt")"
+  fi
+
+  if [[ "$choice" =~ ^[0-9]+$ ]]; then
+    idx="$choice"
+    (( idx >= 1 && idx <= ${#dirs[@]} )) || { err "证书编号超出范围：$choice"; return 1; }
+    printf '%s' "${dirs[$((idx - 1))]}"
+    return 0
+  fi
+
+  for d in "${dirs[@]}"; do
+    if [[ "$(basename "$d")" == "$choice" ]]; then
+      printf '%s' "$d"
+      return 0
+    fi
+  done
+  err "未找到受管证书：$choice"
+  return 1
+}
+
+renew_managed_certificate() {
+  [[ -x "$ACME_BIN" ]] || { err "未检测到 acme.sh：$ACME_BIN"; return 1; }
+  local choice="" dir domain days status
+  local -a renew_args=()
+  list_managed_certificates || true
+  choice="$(ask_default "输入证书编号/名称，或输入 a 续期全部到期证书（0 取消）" "a")"
+  [[ "$choice" == "0" ]] && return 0
+
+  if [[ "${choice,,}" == "a" ]]; then
+    "$ACME_BIN" --cron || { err "acme.sh 批量续期失败。"; return 1; }
+    ok "acme.sh 续期检查已完成。"
+  else
+    dir="$(select_managed_cert_dir "选择要续期的证书" "$choice")" || return 1
+    IFS=$'\t' read -r domain days status <<<"$(cert_expiry_info "$dir/fullchain.pem")"
+    [[ -n "$domain" && "$domain" != "-" ]] || { err "无法从证书解析域名：$dir/fullchain.pem"; return 1; }
+    info "目标证书：$(basename "$dir")（域名：$domain，剩余：$days，状态：$status）"
+    renew_args=(--renew -d "$domain")
+    if confirm "是否强制续期（--force）？"; then
+      renew_args+=(--force)
+    fi
+    "$ACME_BIN" "${renew_args[@]}" || { err "证书续期失败：$domain"; return 1; }
+    chown -R root:"$XRAY_RUN_GROUP" "$dir" 2>/dev/null || true
+    chmod 750 "$dir" 2>/dev/null || true
+    chmod 640 "$dir/fullchain.pem" "$dir/key.pem" 2>/dev/null || true
+    ok "证书续期完成：$domain"
+  fi
+
+  if [[ -n "$INIT_SYS" ]] && xray_exists; then
+    service_restart || warn "Xray 重启失败，请检查服务状态。"
+  fi
+}
+
+delete_managed_certificate() {
+  local requested="${1:-}" dir name refs backup
+  dir="$(select_managed_cert_dir "选择要删除的证书（编号或目录名）" "$requested")" || return 1
+  name="$(basename "$dir")"
+
+  if [[ ! -d "$dir" || -L "$dir" || "$(dirname "$dir")" != "${CERT_DIR%/}" ]]; then
+    err "目标不是受管证书目录：$dir"
+    return 1
+  fi
+
+  refs="$(cert_referencing_inbounds "$dir")"
+  if [[ -n "$refs" ]]; then
+    err "证书目录 $name 仍被以下入站引用，拒绝删除：$refs"
+    warn "请先修改或删除对应入站，再清理该证书。"
+    return 1
+  fi
+
+  confirm "确认删除未被引用的证书目录 ${name}？" || return 0
+  backup="$(backup_now)" || { err "删除前备份失败，操作已取消。"; return 1; }
+  rm -rf -- "$dir"
+  ok "已删除证书目录：$name"
+  info "删除前备份：$backup"
 }
 
 TRANSPORT="raw"
@@ -4931,6 +5247,15 @@ diagnose_inbound() {
     fi
   fi
 
+  if [[ "$protocol" != "tunnel" && "$protocol" != "dokodemo-door" ]]; then
+    if has_private_ip_block_rule "$tag"; then
+      ok "路由已拦截私有/本机地址（geoip:private → block）。"
+    else
+      warn "未检测到私有地址拦截规则（geoip:private → block），客户端可能通过代理访问本机 127.0.0.1 或内网服务。"
+      warnings=$((warnings + 1))
+    fi
+  fi
+
   printf '\n诊断结果：%s 项错误，%s 项警告。\n' "$failures" "$warnings"
   (( failures == 0 ))
 }
@@ -5613,6 +5938,24 @@ outbound_menu() {
   done
 }
 
+has_private_ip_block_rule() {
+  local inbound_tag="${1:-}"
+  local -a files=()
+  shopt -s nullglob
+  files=("$CONF_DIR"/*.json)
+  shopt -u nullglob
+  (( ${#files[@]} > 0 )) || return 1
+  jq -se --arg tag "$inbound_tag" '
+    (["block"] + [.[].outbounds[]? | select(.protocol == "blackhole") | .tag // empty]) as $blocks |
+    any(.[].routing.rules[]?;
+      ((.outboundTag // "") as $ot | $blocks | index($ot) != null) and
+      ((.ip // []) | index("geoip:private") != null) and
+      ((.domain // []) | length == 0) and ((.port // "") == "") and ((.protocol // []) | length == 0) and
+      (((.inboundTag // []) | length == 0) or ($tag != "" and ((.inboundTag // []) | index($tag) != null)))
+    )
+  ' "${files[@]}" >/dev/null 2>&1
+}
+
 routing_conflict_files() {
   local f
   shopt -s nullglob
@@ -5878,7 +6221,7 @@ add_service_route_preset() {
 }
 
 add_block_preset() {
-  local kind="$1" tag rule
+  local kind="$1" tag rule current next
   case "$kind" in
     ads)
       tag="$(ask_route_tag "block-ads")"
@@ -5892,6 +6235,21 @@ add_block_preset() {
         {type:"field",ruleTag:$tag,protocol:["bittorrent"],outboundTag:"block"}
       ')"
       warn "BT 识别依赖入站 sniffing，且加密/混淆 BT 可能无法完全识别。"
+      ;;
+    private)
+      routing_ready || return 1
+      if route_tag_exists "block-private" || has_private_ip_block_rule; then
+        warn "私有地址拦截规则已存在。"
+        return 0
+      fi
+      rule='{"type":"field","ruleTag":"block-private","ip":["geoip:private"],"outboundTag":"block"}'
+      current="$(current_routing_json)"
+      next="$(jq -c --argjson rule "$rule" '
+        .routing.rules = ([$rule] + [(.routing.rules // [])[] | select(.ruleTag != "manager-default")] + [(.routing.rules // [])[] | select(.ruleTag == "manager-default")])
+      ' <<<"$current")"
+      write_routing_json "$next" "已添加私有地址拦截预设：block-private" || return 1
+      info "已将 block-private 置顶；若端口转发目标为本机/内网地址，可在路由菜单调整规则顺序。"
+      return 0
       ;;
     *)
       return 1
@@ -6022,8 +6380,9 @@ add_routing_rule_menu() {
     echo "7) 中国大陆域名 + IP 直连预设"
     echo "8) 广告域名拦截预设"
     echo "9) BitTorrent 拦截预设"
-    echo "10) 设置最终默认出站"
-    echo "11) 自定义 RuleObject JSON"
+    echo "10) 私有地址拦截预设（geoip:private → block，推荐）"
+    echo "11) 设置最终默认出站"
+    echo "12) 自定义 RuleObject JSON"
     echo "0) 返回"
     local c
     read -r -p "请选择: " c || true
@@ -6037,24 +6396,36 @@ add_routing_rule_menu() {
       7) add_china_direct_preset; pause ;;
       8) add_block_preset "ads"; pause ;;
       9) add_block_preset "bittorrent"; pause ;;
-      10) set_default_outbound_route; pause ;;
-      11) import_custom_route_rule; pause ;;
+      10) add_block_preset "private"; pause ;;
+      11) set_default_outbound_route; pause ;;
+      12) import_custom_route_rule; pause ;;
       0) return ;;
     esac
   done
 }
 
 routing_menu() {
+  local prompted_private=0 ans priv_status
   while true; do
     clear || true
+    if (( ! prompted_private )) && [[ ! -f "$ROUTING_FILE" ]] &&
+       routing_ready >/dev/null 2>&1 && ! has_private_ip_block_rule; then
+      prompted_private=1
+      read -r -p "尚未初始化路由，是否默认启用私有地址拦截（geoip:private → block，推荐）？ [Y/n]: " ans || true
+      if [[ -z "$ans" || "${ans,,}" == "y" || "${ans,,}" == "yes" ]]; then
+        add_block_preset "private" || true
+      fi
+    fi
+    if has_private_ip_block_rule; then priv_status="已启用"; else priv_status="未启用"; fi
     echo "========== 路由与分流 =========="
-    echo "规则从上到下匹配，命中第一条后停止。"
+    echo "规则从上到下匹配，命中第一条后停止。私有地址拦截：$priv_status"
     echo "1) 添加规则 / 常用预设"
     echo "2) 查看规则顺序"
     echo "3) 删除规则"
     echo "4) 上移 / 下移规则"
     echo "5) 设置 Domain Strategy"
     echo "6) 查看完整 routing JSON"
+    echo "7) 一键启用私有地址拦截（geoip:private → block）"
     echo "0) 返回"
     local c
     read -r -p "请选择: " c || true
@@ -6070,6 +6441,7 @@ routing_menu() {
         }
         pause
         ;;
+      7) routing_ready && add_block_preset "private"; pause ;;
       0) return ;;
     esac
   done
@@ -7320,20 +7692,129 @@ restore_backup() (
   fi
 )
 
+list_backups_summary() {
+  local -a files=() special=()
+  local f size idx=0 lim lim_label
+  while IFS= read -r f; do
+    [[ -n "$f" ]] && files+=("$f")
+  done < <(list_config_backups_newest_first)
+
+  lim="$(backup_retention_limit)"
+  if (( lim == 0 )); then lim_label="不限制"; else lim_label="${lim} 份"; fi
+
+  echo
+  if (( ${#files[@]} == 0 )); then
+    echo "暂无配置备份。"
+  else
+    printf "配置备份共 %d 份（自动保留上限：%s）：\n" "${#files[@]}" "$lim_label"
+    for f in "${files[@]}"; do
+      idx=$((idx + 1))
+      size="$(du -h "$f" 2>/dev/null | awk '{print $1}' || printf '?')"
+      printf "  %2d) %-44s (%s)\n" "$idx" "$(basename "$f")" "$size"
+    done
+  fi
+
+  if [[ -d "$BACKUP_DIR" ]]; then
+    shopt -s nullglob
+    for f in "$BACKUP_DIR"/pre-migration-* "$BACKUP_DIR"/xray-core-*; do
+      [[ -e "$f" ]] && special+=("$f")
+    done
+    shopt -u nullglob
+  fi
+  if (( ${#special[@]} > 0 )); then
+    echo
+    echo "受保护的历史快照（不参与自动清理）："
+    for f in "${special[@]}"; do
+      printf "  - %s\n" "$(basename "$f")"
+    done
+  fi
+}
+
+cleanup_old_backups() {
+  local -a files=()
+  local f cur default_keep keep to_delete
+  while IFS= read -r f; do
+    [[ -n "$f" ]] && files+=("$f")
+  done < <(list_config_backups_newest_first)
+
+  if (( ${#files[@]} <= 1 )); then
+    info "当前只有 ${#files[@]} 份配置备份，无需清理。"
+    return 0
+  fi
+
+  cur="$(backup_retention_limit)"
+  default_keep="$cur"
+  (( default_keep == 0 )) && default_keep=10
+  keep="$(ask_default "保留最近多少份配置备份（1-1000）" "$default_keep")"
+  if [[ ! "$keep" =~ ^[0-9]+$ ]] || (( keep < 1 || keep > 1000 )); then
+    err "保留数量必须是 1-1000 的整数。"
+    return 1
+  fi
+  if (( ${#files[@]} <= keep )); then
+    info "当前共有 ${#files[@]} 份配置备份，不超过 ${keep} 份，无需清理。"
+    return 0
+  fi
+
+  to_delete=$(( ${#files[@]} - keep ))
+  warn "将删除最旧的 ${to_delete} 份配置备份（不影响 pre-migration-* 与 xray-core-* 快照）。"
+  confirm "确认清理？" || return 0
+  prune_old_backups "$keep"
+}
+
+set_backup_retention_limit() {
+  local cur val f tmp
+  cur="$(backup_retention_limit)"
+  echo
+  echo "当前自动保留配置备份数量：$(if (( cur == 0 )); then echo '0（不限制）'; else echo "$cur"; fi)"
+  echo "输入 1-1000 表示自动保留最近 N 份 xray-config-*.tar.gz，输入 0 表示不自动清理。"
+  val="$(ask_default "新的保留数量" "$cur")"
+  if [[ ! "$val" =~ ^[0-9]+$ ]] || (( val < 0 || val > 1000 )); then
+    err "请输入 0-1000 的整数。"
+    return 1
+  fi
+
+  ensure_layout
+  f="$(backup_retention_file)"
+  tmp="$(mktemp "${STATE_DIR}/.retention.XXXXXX")"
+  printf '%s\n' "$val" >"$tmp"
+  chmod 600 "$tmp"
+  mv "$tmp" "$f"
+  ok "自动保留数量已设置为：$(if (( val == 0 )); then echo '不限制'; else echo "$val 份"; fi)"
+
+  if (( val > 0 )); then
+    local total=0
+    local _b
+    while IFS= read -r _b; do
+      [[ -n "$_b" ]] && total=$((total + 1))
+    done < <(list_config_backups_newest_first)
+    if (( total > val )) && confirm "当前已有 ${total} 份备份，是否立即按新上限清理旧备份？"; then
+      prune_old_backups "$val"
+    fi
+  fi
+}
+
 backup_menu() {
   while true; do
     clear || true
+    local lim lim_label
+    lim="$(backup_retention_limit)"
+    if (( lim == 0 )); then lim_label="不限制"; else lim_label="最近 ${lim} 份"; fi
     echo "========== 备份 / 恢复 =========="
+    printf "自动保留策略：%s（迁移/Core 快照始终保留）\n" "$lim_label"
     echo "1) 立即备份"
     echo "2) 查看备份"
     echo "3) 恢复备份"
+    echo "4) 清理旧备份"
+    echo "5) 设置自动保留数量"
     echo "0) 返回"
     local c f
     read -r -p "请选择: " c || true
     case "$c" in
       1) f="$(backup_now)"; ok "已备份：$f"; pause ;;
-      2) ls -lh "$BACKUP_DIR"/*.tar.gz 2>/dev/null || echo "暂无备份"; pause ;;
+      2) list_backups_summary; pause ;;
       3) restore_backup; pause ;;
+      4) cleanup_old_backups || true; pause ;;
+      5) set_backup_retention_limit || true; pause ;;
       0) return ;;
     esac
   done
@@ -7348,7 +7829,7 @@ service_menu() {
     echo "3) 启动 Xray"
     echo "4) 停止 Xray"
     echo "5) 服务状态"
-    echo "6) 查看日志"
+    echo "6) 日志查看 / 日志级别 / 轮转管理"
     echo "7) 查看版本"
     echo "0) 返回"
     local c
@@ -7359,22 +7840,332 @@ service_menu() {
       3) need_xray && service_start && ok "已启动"; pause ;;
       4) need_xray && service_stop && ok "已停止"; pause ;;
       5) service_status; pause ;;
-      6) show_logs; pause ;;
+      6) log_menu ;;
       7) "$XRAY_BIN" version 2>/dev/null || "$XRAY_BIN" -version 2>/dev/null || true; pause ;;
       0) return ;;
     esac
   done
 }
 
-certificate_menu() {
-  need_xray || return
-  local tag
-  tag="$(ask_default "证书目录名称" "shared-tls")"
-  tls_certificate_wizard "$tag" || return
+log_conflict_files() {
+  local f
+  shopt -s nullglob
+  for f in "$CONF_DIR"/*.json; do
+    [[ "$f" == "$BASE_FILE" ]] && continue
+    if jq -e 'has("log")' "$f" >/dev/null 2>&1; then
+      printf '%s\n' "$f"
+    fi
+  done
+  shopt -u nullglob
+}
+
+base_log_level() {
+  if [[ -f "$BASE_FILE" ]]; then
+    jq -r '.log.loglevel // "warning"' "$BASE_FILE" 2>/dev/null || printf 'warning'
+  else
+    printf 'warning'
+  fi
+}
+
+base_access_log() {
+  if [[ -f "$BASE_FILE" ]]; then
+    jq -r '.log.access // ""' "$BASE_FILE" 2>/dev/null || true
+  fi
+}
+
+log_file_size_label() {
+  local path="$1"
+  if [[ -f "$path" ]]; then
+    du -h "$path" 2>/dev/null | awk '{print $1}' || printf '?'
+  else
+    printf '未创建'
+  fi
+}
+
+set_base_loglevel() {
+  ensure_layout
+  [[ -f "$BASE_FILE" ]] || { err "未找到基础配置文件：$BASE_FILE"; return 1; }
+  local level="${1:-}" conflicts c next
+  conflicts="$(log_conflict_files)"
+  if [[ -n "$conflicts" ]]; then
+    warn "检测到其他配置文件也定义了 log，可能会覆盖 $BASE_FILE 的设置："
+    printf '%s\n' "$conflicts" >&2
+  fi
+
+  if [[ -z "$level" ]]; then
+    echo
+    echo "当前日志级别：$(base_log_level)"
+    echo "1) debug（排查问题用，日志较大）"
+    echo "2) info"
+    echo "3) warning（默认推荐）"
+    echo "4) error"
+    echo "5) none（关闭日志输出）"
+    read -r -p "请选择 [3]: " c || true
+    case "${c:-3}" in
+      1) level="debug" ;;
+      2) level="info" ;;
+      3) level="warning" ;;
+      4) level="error" ;;
+      5) level="none" ;;
+      *) err "无效选择。"; return 1 ;;
+    esac
+  fi
+
+  case "$level" in
+    debug|info|warning|error|none) ;;
+    *) err "不支持的日志级别：$level"; return 1 ;;
+  esac
+
+  next="$(jq -c --arg level "$level" '.log = ((.log // {}) + {loglevel: $level})' "$BASE_FILE")"
+  safe_write_config_file "$(basename "$BASE_FILE")" "$next" "已更新日志级别：$level"
+}
+
+toggle_base_access_log() {
+  ensure_layout
+  [[ -f "$BASE_FILE" ]] || { err "未找到基础配置文件：$BASE_FILE"; return 1; }
+  local mode="${1:-}" cur target conflicts next msg
+  conflicts="$(log_conflict_files)"
+  if [[ -n "$conflicts" ]]; then
+    warn "检测到其他配置文件也定义了 log，可能会覆盖 $BASE_FILE 的设置："
+    printf '%s\n' "$conflicts" >&2
+  fi
+
+  cur="$(base_access_log)"
+  if [[ -z "$mode" ]]; then
+    if [[ "$cur" == "none" ]]; then
+      mode="on"
+    else
+      mode="off"
+    fi
+  fi
+
+  case "$mode" in
+    off)
+      target="none"
+      msg="已关闭 Xray 访问日志（access.log）"
+      ;;
+    on)
+      target="${LOG_DIR}/access.log"
+      msg="已开启 Xray 访问日志：$target"
+      ;;
+    *)
+      err "无效的访问日志模式：$mode"
+      return 1
+      ;;
+  esac
+
+  next="$(jq -c --arg access "$target" '.log = ((.log // {}) + {access: $access})' "$BASE_FILE")"
+  safe_write_config_file "$(basename "$BASE_FILE")" "$next" "$msg"
+}
+
+configure_logrotate() {
+  local dir tmp
+  if [[ "$INIT_SYS" == "openrc" ]] ||
+     [[ ! -d "$(dirname "$LOGROTATE_FILE")" && -d "$(dirname "$CRON_LOGROTATE_FILE")" ]]; then
+    dir="$(dirname "$CRON_LOGROTATE_FILE")"
+    mkdir -p "$dir" || return 1
+    [[ -w "$dir" ]] || { warn "没有写入权限：$dir"; return 1; }
+    tmp="$(mktemp "$dir/.xray-manager-logrotate.XXXXXX")"
+    cat >"$tmp" <<EOF
+#!/bin/sh
+for f in '${LOG_DIR}/access.log' '${LOG_DIR}/error.log'; do
+  [ -f "\$f" ] && [ ! -L "\$f" ] || continue
+  [ -s "\$f" ] || continue
+  i=6
+  while [ "\$i" -ge 1 ]; do
+    next=\$((i + 1))
+    [ -f "\$f.\$i.gz" ] && mv -f "\$f.\$i.gz" "\$f.\$next.gz"
+    i=\$((i - 1))
+  done
+  if gzip -c "\$f" >"\$f.1.gz.tmp" 2>/dev/null; then
+    chmod 600 "\$f.1.gz.tmp" 2>/dev/null || true
+    mv -f "\$f.1.gz.tmp" "\$f.1.gz"
+    : >"\$f"
+  else
+    rm -f "\$f.1.gz.tmp"
+  fi
+done
+EOF
+    chmod 755 "$tmp"
+    mv "$tmp" "$CRON_LOGROTATE_FILE"
+    ok "已配置 OpenRC 每日日志轮转：$CRON_LOGROTATE_FILE"
+    if [[ "$INIT_SYS" == "openrc" ]] && command -v rc-service >/dev/null 2>&1; then
+      if ! rc-service crond status >/dev/null 2>&1; then
+        warn "检测到 crond 未运行，Alpine 每日日志轮转需要启用：rc-update add crond default && rc-service crond start"
+      fi
+    fi
+    return 0
+  fi
+
+  dir="$(dirname "$LOGROTATE_FILE")"
+  if [[ ! -d "$dir" ]]; then
+    if [[ -n "${XRAY_MANAGER_LOGROTATE_FILE:-}" ]]; then
+      mkdir -p "$dir" || return 1
+    else
+      warn "未检测到 logrotate 目录（$dir），跳过自动配置。请确认已安装 logrotate。"
+      return 1
+    fi
+  fi
+  [[ -w "$dir" ]] || { warn "没有写入权限：$dir"; return 1; }
+
+  tmp="$(mktemp "$dir/.xray-manager.XXXXXX")"
+  cat >"$tmp" <<EOF
+"${LOG_DIR}/access.log" "${LOG_DIR}/error.log" {
+    daily
+    rotate 7
+    maxsize 20M
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+}
+EOF
+  chmod 644 "$tmp"
+  mv "$tmp" "$LOGROTATE_FILE"
+  ok "已配置日志轮转：$LOGROTATE_FILE"
+}
+
+follow_logs() {
   echo
-  ok "证书准备完成："
-  echo "Cert: $MANAGED_CERT"
-  echo "Key : $MANAGED_KEY"
+  echo "实时跟踪日志（按 Ctrl-C 返回日志菜单）："
+  echo "1) systemd 服务日志（journalctl -f）"
+  echo "2) Xray error.log"
+  echo "3) Xray access.log"
+  local c
+  read -r -p "请选择 [2]: " c || true
+  case "${c:-2}" in
+    1)
+      if [[ "$INIT_SYS" == "systemd" ]]; then
+        ( trap 'exit 0' INT; journalctl -u xray -f --no-pager ) || true
+      else
+        warn "当前非 systemd 环境，改用 error.log 跟踪。"
+        ( trap 'exit 0' INT; tail -n 50 -f "$LOG_DIR/error.log" ) || true
+      fi
+      ;;
+    2)
+      [[ -f "$LOG_DIR/error.log" ]] || { warn "日志文件不存在：$LOG_DIR/error.log"; return 0; }
+      ( trap 'exit 0' INT; tail -n 50 -f "$LOG_DIR/error.log" ) || true
+      ;;
+    3)
+      [[ -f "$LOG_DIR/access.log" ]] || { warn "日志文件不存在：$LOG_DIR/access.log"; return 0; }
+      ( trap 'exit 0' INT; tail -n 50 -f "$LOG_DIR/access.log" ) || true
+      ;;
+    *) warn "无效选择。" ;;
+  esac
+}
+
+filter_logs() {
+  echo
+  echo "按关键字过滤最近日志："
+  echo "1) Xray error.log"
+  echo "2) Xray access.log"
+  echo "3) systemd 服务日志"
+  local c kw
+  read -r -p "请选择 [1]: " c || true
+  kw="$(ask_required "搜索关键字")"
+  echo
+  case "${c:-1}" in
+    1) grep -F -- "$kw" "$LOG_DIR/error.log" 2>/dev/null | tail -n 100 || echo "无匹配记录。" ;;
+    2) grep -F -- "$kw" "$LOG_DIR/access.log" 2>/dev/null | tail -n 100 || echo "无匹配记录。" ;;
+    3)
+      if [[ "$INIT_SYS" == "systemd" ]]; then
+        journalctl -u xray --no-pager -n 500 2>/dev/null | grep -F -- "$kw" | tail -n 100 || echo "无匹配记录。"
+      else
+        warn "当前非 systemd 环境。"
+      fi
+      ;;
+    *) warn "无效选择。" ;;
+  esac
+}
+
+log_menu() {
+  while true; do
+    clear || true
+    local lvl acc acc_label rot_label
+    lvl="$(base_log_level)"
+    acc="$(base_access_log)"
+    if [[ "$acc" == "none" ]]; then
+      acc_label="已关闭 (none)"
+    elif [[ -n "$acc" ]]; then
+      acc_label="已开启 (${acc}, $(log_file_size_label "$acc"))"
+    else
+      acc_label="未显式配置"
+    fi
+    if [[ -f "$LOGROTATE_FILE" ]]; then
+      rot_label="已配置 ($LOGROTATE_FILE)"
+    elif [[ -x "$CRON_LOGROTATE_FILE" ]]; then
+      rot_label="已配置 ($CRON_LOGROTATE_FILE)"
+    else
+      rot_label="未配置"
+    fi
+
+    echo "========== 日志管理 =========="
+    printf "日志级别 : %s | error.log: %s\n" "$lvl" "$(log_file_size_label "$LOG_DIR/error.log")"
+    printf "访问日志 : %s\n" "$acc_label"
+    printf "日志轮转 : %s\n" "$rot_label"
+    echo "1) 最近 80 行 systemd/OpenRC 服务日志"
+    echo "2) 查看 Xray error.log（最近 100 行）"
+    echo "3) 查看 Xray access.log（最近 100 行）"
+    echo "4) 实时跟踪日志（Ctrl-C 返回）"
+    echo "5) 按关键字过滤日志"
+    echo "6) 调整日志级别（debug/info/warning/error/none）"
+    echo "7) 开启 / 关闭访问日志（access.log）"
+    echo "8) 配置 / 检查自动日志轮转"
+    echo "0) 返回"
+    local c
+    read -r -p "请选择: " c || true
+    case "$c" in
+      1)
+        if [[ "$INIT_SYS" == "systemd" ]]; then
+          journalctl -u xray --no-pager -n 80 || true
+        else
+          tail -n 80 "$LOG_DIR/error.log" 2>/dev/null || true
+        fi
+        pause
+        ;;
+      2) tail -n 100 "$LOG_DIR/error.log" 2>/dev/null || true; pause ;;
+      3) tail -n 100 "$LOG_DIR/access.log" 2>/dev/null || true; pause ;;
+      4) follow_logs; pause ;;
+      5) filter_logs; pause ;;
+      6) need_xray && set_base_loglevel || true; pause ;;
+      7) need_xray && toggle_base_access_log || true; pause ;;
+      8) configure_logrotate || true; pause ;;
+      0) return ;;
+    esac
+  done
+}
+
+certificate_menu() {
+  while true; do
+    clear || true
+    echo "========== TLS 证书管理 =========="
+    echo "证书目录：$CERT_DIR"
+    echo "1) 查看已管理证书（域名 / 到期天数 / 引用入站）"
+    echo "2) 签发 / 导入证书（已有证书 / HTTP-01 / Cloudflare DNS-01）"
+    echo "3) 手动续期证书（acme.sh）"
+    echo "4) 删除未被引用的证书"
+    echo "0) 返回"
+    local c tag
+    read -r -p "请选择: " c || true
+    case "$c" in
+      1) list_managed_certificates || true; pause ;;
+      2)
+        need_xray || { pause; continue; }
+        tag="$(ask_default "证书目录名称" "shared-tls")"
+        if tls_certificate_wizard "$tag"; then
+          echo
+          ok "证书准备完成："
+          echo "Cert: $MANAGED_CERT"
+          echo "Key : $MANAGED_KEY"
+        fi
+        pause
+        ;;
+      3) renew_managed_certificate || true; pause ;;
+      4) delete_managed_certificate || true; pause ;;
+      0) return ;;
+    esac
+  done
 }
 
 system_info() {
@@ -7571,7 +8362,7 @@ main_menu() {
       9) with_manager_lock "备份与恢复" backup_menu || { pause; continue; } ;;
       10) with_manager_lock "UFW 管理" ufw_menu || { pause; continue; } ;;
       11) with_manager_lock "BBR 管理" bbr_menu_action || true; pause ;;
-      12) with_manager_lock "TLS 证书管理" certificate_menu || true; pause ;;
+      12) with_manager_lock "TLS 证书管理" certificate_menu || { pause; continue; } ;;
       13) with_manager_lock "IPv6-only 网络管理" ipv6_only_menu || { pause; continue; } ;;
       14) with_manager_lock "离线导入" offline_import_menu || true; pause ;;
       15) system_info; pause ;;
