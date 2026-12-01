@@ -14,7 +14,7 @@ First contact: read [AGENTS.md](../../AGENTS.md), then this file or `--ai`. Neve
 | xray-manager.sh | 32755 | 1003 | launcher/self-update only |
 | README.md | 31787 | 584 | user-doc edits only |
 | CHANGELOG.md | 29904 | 329 | release notes only |
-| tests/smoke-configs.sh | 21137 | 563 | config-generation tests |
+| tests/smoke-configs.sh | 21113 | 563 | config-generation tests |
 
 Cap: about 500 lines of Core per turn. Prefer `bash scripts/maintainer-map.sh --ai "<task>"`.
 

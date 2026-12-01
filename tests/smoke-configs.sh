@@ -531,10 +531,10 @@ test_stats_api_and_empty_users() {
   }
 
   # Disabling the sole user leaves users:[] cleanly accepted by Xray-core v26
-  disable_inbound_user_by_label "sa-vless" "sa-vless-user1@xray.local" "quota" >/dev/null
-  disable_inbound_user_by_label "sa-vmess" "sa-vmess-user1@xray.local" "quota" >/dev/null
-  disable_inbound_user_by_label "sa-trojan" "sa-trojan-user1@xray.local" "expired" >/dev/null
-  disable_inbound_user_by_label "sa-hy2" "sa-hy2-user1@xray.local" "expired" >/dev/null
+  disable_inbound_user_by_label "sa-vless" "sa-vless@xray.local" "quota" >/dev/null
+  disable_inbound_user_by_label "sa-vmess" "sa-vmess@xray.local" "quota" >/dev/null
+  disable_inbound_user_by_label "sa-trojan" "sa-trojan@xray.local" "expired" >/dev/null
+  disable_inbound_user_by_label "sa-hy2" "sa-hy2@xray.local" "expired" >/dev/null
   assert_config
 }
 
