@@ -389,6 +389,8 @@ REALITY 会把未通过认证的连接转发到 `target` 以维持正常 TLS 站
 - HTTP Proxy（仅 TCP）
 - WireGuard / WARP 手动配置及标准 `.conf` 导入，支持 `PresharedKey`、IPv6、`PersistentKeepalive` 和 WARP `Reserved`；默认使用 userspace TUN，避免容器权限和路由表冲突
 - Shadowsocks
+- VLESS（REALITY / TLS）、VMess、Trojan、Hysteria2 远端出站，支持链式代理 `dialerProxy`（含环路检测与出站管理菜单在线切换）
+- 从分享链接导入出站（支持 `vless://`、`vmess://`、`trojan://`、`ss://`、`hysteria2://` / `hy2://`、`socks5://`、`http://`）
 - 自定义单个 `OutboundObject` JSON
 
 标准 WireGuard 配置可在 `3) 出站管理 → 1) 添加出站 → 7) 导入标准 WireGuard / WARP .conf` 中通过文件路径或直接粘贴导入。服务端 `PublicKey` 必须来自现有服务端；如果手动选择自动生成客户端私钥，必须先把对应客户端公钥登记到对端。WARP 账号不能直接使用未注册的随机客户端密钥。`.conf` 中的 `DNS` 不会改写宿主机 DNS，Xray 仍使用自己的 DNS 配置。
@@ -429,17 +431,17 @@ REALITY 会把未通过认证的连接转发到 `target` 以维持正常 TLS 站
 
 ## 卸载
 
-本项目没有写入系统的卸载脚本，可以手动移除已安装的文件：
+脚本提供分级安全卸载命令（也可在主菜单选择 `17) 卸载 Xray / Xray Manager`）：
 
 ```bash
-sudo xraym --version            # 确认当前安装位置
-sudo rm -f /usr/local/sbin/xraym
-sudo rm -rf /usr/local/lib/xray-manager
+sudo xraym --uninstall --dry-run             # 仅预演卸载计划，不修改任何文件
+sudo xraym --uninstall --manager-only        # 仅卸载 Xray Manager，保留 Xray-core 与全部配置/备份
+sudo xraym --uninstall                       # 交互选择模式；非交互下默认卸载 Manager + Xray + 服务（保留配置/备份）
+sudo xraym --uninstall --purge               # 完全清理（需输入 UNINSTALL 确认，额外移除配置、证书、日志、备份与受管 UFW/BBR）
 ```
 
-Xray-core 由用户安装，是否移除由用户决定：官方安装器系统上可执行 `sudo bash install-release.sh remove`，或手动删除 `/usr/local/bin/xray`、`/usr/local/etc/xray`、`/usr/local/share/xray` 与对应服务单元。
-
-配置、证书、WireGuard 客户端资料与备份位于 `/etc/xray-manager/` 与 `/usr/local/etc/xray/`；删除前请先备份。
+- **保留安全边界**：所有模式均不会卸载系统软件包、`/root/.acme.sh`、SSH 规则或用户手动添加的 UFW 规则；`--purge` 仅清理带 `XrayManager:`/`xray-manager:` 注释的 UFW 规则及由本脚本创建的 BBR sysctl 文件。
+- 非交互脚本化调用可追加 `--yes`，高危路径会被安全保护直接拒绝。
 
 ## 维护与故障定位
 

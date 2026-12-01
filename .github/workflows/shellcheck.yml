@@ -44,6 +44,8 @@ jobs:
           bash -n tests/legacy-manager-upgrade.sh
           bash -n tests/anonymous-public-verify.sh
           bash -n tests/ops-hardening.sh
+          bash -n tests/chain-outbounds.sh
+          bash -n tests/uninstall.sh
       - name: Verify project version
         run: |
           test "$(tr -d '[:space:]' < VERSION)" = "$(sed -n 's/^PROJECT_VERSION="\(.*\)"/\1/p' xray-manager.sh | head -n1)"
@@ -78,6 +80,8 @@ jobs:
           shellcheck -S warning tests/legacy-manager-upgrade.sh
           shellcheck -S warning tests/anonymous-public-verify.sh
           shellcheck -e SC2034 -S warning tests/ops-hardening.sh
+          shellcheck -e SC2034 -S warning tests/chain-outbounds.sh
+          shellcheck -S warning tests/uninstall.sh
       - name: Offline import test
         run: bash tests/offline-install.sh
       - name: Bootstrap dependency test
@@ -104,6 +108,10 @@ jobs:
         run: bash tests/wireguard-management.sh
       - name: Operational hardening test
         run: bash tests/ops-hardening.sh
+      - name: Chain outbounds and share-link import test
+        run: bash tests/chain-outbounds.sh
+      - name: Uninstall workflow test
+        run: bash tests/uninstall.sh
       - name: Xray configuration smoke tests
         run: |
           XRAY_VERSION="$(tr -d '[:space:]' < XRAY_VERSION)"

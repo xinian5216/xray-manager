@@ -414,6 +414,79 @@ test_routing_conflict_guard() {
   [[ ! -f "$ROUTING_FILE" ]]
 }
 
+test_chain_outbounds_and_share_link_roundtrip() {
+  local rt_pubkey rt_json
+  reset_case chain-outbounds
+  generate_reality_keys
+  rt_pubkey="$REALITY_PUBLIC"
+
+  add_vless_outbound <<< "$(printf 'hop1-vless\n198.51.100.10\n443\n11111111-1111-4111-8111-111111111111\n\n1\n1\nexample.com\n%s\nabcd1234\n\n\n\n\n' "$rt_pubkey")" >/dev/null
+  assert_config
+
+  add_vmess_outbound <<< $'hop-vmess\nvm.example.com\n8443\n22222222-2222-4222-8222-222222222222\n\n4\n/ws\nvm.example.com\n1\n\n\n\nn\n\n' >/dev/null
+  assert_config
+
+  add_trojan_outbound <<< $'hop-trojan\ntr.example.com\n443\ntr-secret\n1\n1\n\n\n\nn\n\n' >/dev/null
+  assert_config
+
+  add_hysteria2_outbound <<< $'hop2-hy2\nhy.example.com\n8443\nhy-secret\n\n\n\nn\nhop1-vless\n' >/dev/null
+  jq -e '.outbounds[0].streamSettings.sockopt.dialerProxy == "hop1-vless"' \
+    "$CONF_DIR/20_outbound_hop2-hy2_tail.json" >/dev/null
+  assert_config
+
+  add_domain_route <<< $'\ngeosite:google\nhop2-hy2\n' >/dev/null
+  assert_config
+
+  # Round-trip existing inbounds -> build_share_link -> parse_share_link_to_outbound_json -> assert_config
+  mkdir -p "$TEST_ROOT/rt-cert"
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+    -subj /CN=rt.example.com \
+    -keyout "$TEST_ROOT/rt-cert/key.pem" \
+    -out "$TEST_ROOT/rt-cert/fullchain.pem" >/dev/null 2>&1
+  tls_certificate_wizard() {
+    TLS_DOMAIN="rt.example.com"
+    MANAGED_CERT="$TEST_ROOT/rt-cert/fullchain.pem"
+    MANAGED_KEY="$TEST_ROOT/rt-cert/key.pem"
+  }
+
+  XRAY_MANAGER_SKIP_TARGET_PROBE=1 \
+    add_vless <<< $'rt-vless\n12443\n\n11111111-1111-4111-8111-111111111111\n\n\nexample.com\n\n\n\ny' >/dev/null
+  build_share_link "$CONF_DIR/10_inbound_rt-vless.json" 1 "198.51.100.20" "rt-vless"
+  rt_json="$(parse_share_link_to_outbound_json "$SHARE_LINK" "rt-vless-out")"
+  safe_write_outbound "rt-vless-out" "$rt_json" >/dev/null
+  assert_config
+
+  add_vmess <<< $'rt-vmess\n12444\n\n\n4\n/rtws\nrt.example.com\n2\ny' >/dev/null
+  build_share_link "$CONF_DIR/10_inbound_rt-vmess.json" 1 "rt.example.com" "rt-vmess"
+  rt_json="$(parse_share_link_to_outbound_json "$SHARE_LINK" "rt-vmess-out")"
+  safe_write_outbound "rt-vmess-out" "$rt_json" >/dev/null
+  assert_config
+
+  add_trojan <<< $'rt-trojan\n12445\n\n\n\n\n\n\n' >/dev/null
+  build_share_link "$CONF_DIR/10_inbound_rt-trojan.json" 1 "rt.example.com" "rt-trojan"
+  rt_json="$(parse_share_link_to_outbound_json "$SHARE_LINK" "rt-trojan-out")"
+  safe_write_outbound "rt-trojan-out" "$rt_json" >/dev/null
+  assert_config
+
+  add_shadowsocks <<< $'rt-ss\n12446\n\n\n\n\n' >/dev/null
+  build_share_link "$CONF_DIR/10_inbound_rt-ss.json" 0 "198.51.100.20" "rt-ss"
+  rt_json="$(parse_share_link_to_outbound_json "$SHARE_LINK" "rt-ss-out")"
+  safe_write_outbound "rt-ss-out" "$rt_json" >/dev/null
+  assert_config
+
+  add_hysteria2 <<< $'rt-hy2\n12447\n\n\n\n\n\n\n' >/dev/null
+  build_share_link "$CONF_DIR/10_inbound_rt-hy2.json" 1 "rt.example.com" "rt-hy2"
+  rt_json="$(parse_share_link_to_outbound_json "$SHARE_LINK" "rt-hy2-out")"
+  safe_write_outbound "rt-hy2-out" "$rt_json" >/dev/null
+  assert_config
+
+  add_socks <<< $'rt-socks\n12448\n\n\n\n\ny' >/dev/null
+  build_share_link "$CONF_DIR/10_inbound_rt-socks.json" 1 "127.0.0.1" "rt-socks"
+  rt_json="$(parse_share_link_to_outbound_json "$SHARE_LINK" "rt-socks-out")"
+  safe_write_outbound "rt-socks-out" "$rt_json" >/dev/null
+  assert_config
+}
+
 test_retry_inputs
 test_shadowsocks_secret_generation
 test_reality_target_risk_detection
@@ -433,5 +506,6 @@ test_trojan_tls
 test_wireguard
 test_outbounds_routing_and_forwarding
 test_routing_conflict_guard
+test_chain_outbounds_and_share_link_roundtrip
 
 echo "All Xray configuration smoke tests passed."

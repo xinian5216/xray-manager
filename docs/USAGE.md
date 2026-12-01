@@ -170,6 +170,9 @@ WireGuard 创建入站时可自动生成客户端密钥对和 `10.66.66.x/32` �
 - WireGuard / WARP：手工填写 PrivateKey、客户端地址、Endpoint、服务端 PublicKey，可选 `PresharedKey`、WARP `Reserved` 与 KeepAlive
 - 导入标准 WireGuard / WARP `.conf`：文件路径或终端粘贴，自动识别 `[Interface]` / `[Peer]`、双栈地址、`PresharedKey`、MTU 和 `PersistentKeepalive`
 - Shadowsocks
+- VLESS / VMess / Trojan / Hysteria2 远端出站：均支持可选前置链式出站 `dialerProxy`
+- 从分享链接导入出站：支持 `vless://`、`vmess://`、`trojan://`、`ss://`、`hysteria2://` / `hy2://`、`socks5://`、`http://`（遇到 `allowInsecure=true` 会额外确认，拒绝未支持的 SIP003 plugin / Hysteria2 obfs）
+- 链式代理管理（`3) 出站管理 → 4) 设置 / 清除链式代理（dialerProxy）`）：为受管出站绑定、修改或清除前置出站，并阻止自环/多跳环路及 `block` 引用
 - 自定义 `OutboundObject` JSON
 
 导入入口：
@@ -177,7 +180,7 @@ WireGuard 创建入站时可自动生成客户端密钥对和 `10.66.66.x/32` �
 ```text
 3) 出站管理
 → 1) 添加出站
-→ 7) 导入标准 WireGuard / WARP .conf
+→ 10) 从分享链接导入出站 / 11) 导入标准 WireGuard / WARP .conf
 ```
 
 粘贴导入时，单独输入 `END` 结束。导入不会执行 `.conf` 里的 `PostUp` 等宿主机命令，也不会改写系统 DNS 或默认路由。服务端公钥必须由服务端提供；客户端私钥如使用 `auto` 自动生成，需要将对应公钥预先登记到自建服务端，不能直接替代已注册的 WARP 密钥。
@@ -347,3 +350,16 @@ GitHub API 不可用（超时、限额、JSON 异常）时可以选择重试、�
 正式恢复使用同文件系统内的暂存与回滚目录切换配置、证书和 WireGuard
 客户端资料；切换后的完整配置测试或 Xray 重启失败时，会自动恢复操作前
 状态并再次启动服务。旧版不含清单的合法备份仍可恢复。
+
+## 16. 卸载
+
+选择主菜单 `17) 卸载 Xray / Xray Manager`，或直接执行命令行：
+
+```bash
+sudo xraym --uninstall --dry-run             # 预演将移除和保留的目录/文件
+sudo xraym --uninstall --manager-only        # 仅卸载 Manager，保留 Xray-core 与所有配置/备份
+sudo xraym --uninstall                       # 交互选择模式（标准卸载默认保留配置、证书、日志与备份）
+sudo xraym --uninstall --purge               # 完全清理（需输入 UNINSTALL 确认）
+```
+
+`--purge` 会停止并移除 `xray` 服务、二进制、GeoData、日志轮转、配置、证书、日志、备份、受管 BBR 配置（仅含 `# Managed by xray-manager`）及本脚本创建的带 `XrayManager:`/`xray-manager:` 注释的 UFW 规则，不会触碰 SSH 规则、用户自建防火墙规则、`/root/.acme.sh` 或系统软件包。

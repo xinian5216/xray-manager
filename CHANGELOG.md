@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.10.0 / Core v1.10.0 - 2026-12-01
+
+### Added
+- 新增中转 / 链式出站向导与 `dialerProxy` 管理：出站管理支持直接添加 `VLESS`（REALITY / TLS / Vision）、`VMess`、`Trojan` 与 `Hysteria2` 远端出站；支持在创建时或通过 `出站管理 → 4) 设置 / 清除链式代理（dialerProxy）` 绑定/修改/清除前置出站，内置自环与多跳环路检测、防删除引用检查，`list_outbounds` 新增 `DIALER` 列并兼容扁平、`vnext` 与 `servers` 出站结构。
+- 新增分享链接反向导入出站：`parse_share_link_to_outbound_json` 与 `import_share_link_outbound` 支持导入 `vless://`、`vmess://`（标准及 URL-safe Base64 JSON）、`trojan://`、`ss://`（SIP002 及传统格式，兼容 SS2022 `master:user` 密钥并拒绝不支持的 SIP003 plugin）、`hysteria2://` / `hy2://`（支持上下行 Brutal 速率并提示 `allowInsecure` 风险）、`socks5://` / `socks://` 与 `http://`。
+- 新增分级安全卸载：`xraym --uninstall [--manager-only | --purge] [--yes] [--dry-run]` 与主菜单 `17) 卸载 Xray / Xray Manager`。支持 `--manager-only`（仅卸载管理脚本）、标准卸载（卸载管理脚本、Xray-core、服务单元与日志轮转，保留配置/证书/日志/备份）与 `--purge`（额外清理配置、证书、日志、备份、受管 BBR 文件及仅由本脚本创建的 `XrayManager:`/`xray-manager:` UFW 规则；要求输入 `UNINSTALL` 二次确认）；内置关键系统目录保护与 `--dry-run` 预演。
+- 新增独立回归测试 `tests/chain-outbounds.sh` 与 `tests/uninstall.sh`，并在 `tests/smoke-configs.sh` 中用真实 Xray-core（`v26.3.27`）验证多跳链式出站与 `build_share_link` → `parse_share_link_to_outbound_json` 往返配置。
+
+### Changed
+- `show_outbound_details` 脱敏清单补充 `auth` 与 `id`，保持 `publicKey` 可见。
+- `xray-manager.sh` 版本升级至 `1.10.0`，CLI 参数分发支持透传多参数卸载选项。
+
 ## v1.9.1 / Core v1.9.1 - 2026-12-01
 
 ### Added

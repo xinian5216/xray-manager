@@ -1,42 +1,47 @@
 # file	start	end	name	areas
-xray-manager.sh	28	28	info	
-xray-manager.sh	29	29	ok	
-xray-manager.sh	30	30	warn	
-xray-manager.sh	31	32	err	
-xray-manager.sh	33	53	usage	launcher
-xray-manager.sh	54	80	manager_version_action	launcher
-xray-manager.sh	81	104	approve_target_version	launcher
-xray-manager.sh	105	135	acquire_manager_lock	launcher
-xray-manager.sh	136	154	release_manager_lock	launcher
-xray-manager.sh	155	163	cleanup_legacy_update_state	launcher
-xray-manager.sh	164	168	get_token	launcher
-xray-manager.sh	169	191	curl_private	launcher
-xray-manager.sh	192	202	sha256_file	launcher
-xray-manager.sh	203	215	verify_payload	launcher
-xray-manager.sh	216	230	patch_core_for_launcher	launcher
-xray-manager.sh	231	239	manager_layout_paths	launcher
-xray-manager.sh	240	249	manager_can_write	launcher
-xray-manager.sh	250	256	manager_needs_sudo	launcher
-xray-manager.sh	257	268	run_priv	launcher
-xray-manager.sh	269	276	read_project_version	launcher
-xray-manager.sh	277	284	read_core_version	launcher
-xray-manager.sh	285	291	resolve_link	launcher
-xray-manager.sh	292	303	verify_release_dir	launcher
-xray-manager.sh	304	321	selfcheck_current_release	launcher
-xray-manager.sh	322	341	atomic_symlink	launcher
-xray-manager.sh	342	345	install_release_file	launcher
-xray-manager.sh	346	365	replace_with_symlink	launcher
-xray-manager.sh	366	375	ensure_compat_links	launcher
-xray-manager.sh	376	386	choose_release_dir	launcher
-xray-manager.sh	387	400	prune_old_releases	launcher
-xray-manager.sh	401	446	migrate_legacy_layout	launcher
-xray-manager.sh	447	456	restore_current_link	launcher
-xray-manager.sh	457	554	install_pair	launcher
-xray-manager.sh	555	588	rollback_manager	launcher
-xray-manager.sh	589	641	self_update_github	launcher
-xray-manager.sh	642	646	self_update	launcher
-xray-manager.sh	647	663	print_version	launcher
-xray-manager.sh	664	711	run_core	launcher
+xray-manager.sh	39	39	info	
+xray-manager.sh	40	40	ok	
+xray-manager.sh	41	41	warn	
+xray-manager.sh	42	43	err	
+xray-manager.sh	44	66	usage	launcher
+xray-manager.sh	67	93	manager_version_action	launcher
+xray-manager.sh	94	117	approve_target_version	launcher
+xray-manager.sh	118	148	acquire_manager_lock	launcher
+xray-manager.sh	149	167	release_manager_lock	launcher
+xray-manager.sh	168	176	cleanup_legacy_update_state	launcher
+xray-manager.sh	177	181	get_token	launcher
+xray-manager.sh	182	204	curl_private	launcher
+xray-manager.sh	205	215	sha256_file	launcher
+xray-manager.sh	216	228	verify_payload	launcher
+xray-manager.sh	229	243	patch_core_for_launcher	launcher
+xray-manager.sh	244	252	manager_layout_paths	launcher
+xray-manager.sh	253	262	manager_can_write	launcher
+xray-manager.sh	263	269	manager_needs_sudo	launcher
+xray-manager.sh	270	281	run_priv	launcher
+xray-manager.sh	282	289	read_project_version	launcher
+xray-manager.sh	290	297	read_core_version	launcher
+xray-manager.sh	298	304	resolve_link	launcher
+xray-manager.sh	305	316	verify_release_dir	launcher
+xray-manager.sh	317	334	selfcheck_current_release	launcher
+xray-manager.sh	335	354	atomic_symlink	launcher
+xray-manager.sh	355	358	install_release_file	launcher
+xray-manager.sh	359	378	replace_with_symlink	launcher
+xray-manager.sh	379	388	ensure_compat_links	launcher
+xray-manager.sh	389	399	choose_release_dir	launcher
+xray-manager.sh	400	413	prune_old_releases	launcher
+xray-manager.sh	414	459	migrate_legacy_layout	launcher
+xray-manager.sh	460	469	restore_current_link	launcher
+xray-manager.sh	470	567	install_pair	launcher
+xray-manager.sh	568	601	rollback_manager	launcher
+xray-manager.sh	602	654	self_update_github	launcher
+xray-manager.sh	655	659	self_update	launcher
+xray-manager.sh	660	676	print_version	launcher
+xray-manager.sh	677	696	uninstall_safe_path_guard	launcher
+xray-manager.sh	697	724	uninstall_remove_ufw_rules	launcher
+xray-manager.sh	725	734	uninstall_remove_bbr_sysctl	launcher
+xray-manager.sh	735	766	uninstall_stop_and_remove_service	launcher
+xray-manager.sh	767	934	uninstall_manager	launcher
+xray-manager.sh	935	987	run_core	launcher
 install.sh	40	40	info	
 install.sh	41	41	ok	
 install.sh	42	42	warn	
@@ -270,119 +275,142 @@ lib/xray-manager-core.sh	5323	5332	csv_to_json_array	outbound
 lib/xray-manager-core.sh	5333	5345	outbound_tag_exists	outbound
 lib/xray-manager-core.sh	5346	5358	inbound_tag_exists	outbound
 lib/xray-manager-core.sh	5359	5372	find_outbound_file	outbound
-lib/xray-manager-core.sh	5373	5409	list_outbounds	outbound
-lib/xray-manager-core.sh	5410	5422	choose_outbound_tag	outbound
-lib/xray-manager-core.sh	5423	5430	safe_write_outbound	outbound
-lib/xray-manager-core.sh	5431	5462	add_freedom_outbound	outbound
-lib/xray-manager-core.sh	5463	5500	add_plain_proxy_outbound	outbound
-lib/xray-manager-core.sh	5501	5531	add_shadowsocks_outbound	outbound
-lib/xray-manager-core.sh	5532	5553	wireguard_reserved_json	outbound
-lib/xray-manager-core.sh	5554	5573	wireguard_validate_strategy	outbound
-lib/xray-manager-core.sh	5574	5626	build_wireguard_outbound_json	outbound
-lib/xray-manager-core.sh	5627	5637	wireguard_userspace_choice	outbound
-lib/xray-manager-core.sh	5638	5673	add_wireguard_outbound	outbound
-lib/xray-manager-core.sh	5674	5680	wireguard_trim	outbound
-lib/xray-manager-core.sh	5681	5757	parse_wireguard_config	outbound
-lib/xray-manager-core.sh	5758	5797	import_wireguard_outbound	outbound
-lib/xray-manager-core.sh	5798	5819	import_custom_outbound	outbound
-lib/xray-manager-core.sh	5820	5845	show_outbound_details	outbound
-lib/xray-manager-core.sh	5846	5865	outbound_is_referenced	outbound
-lib/xray-manager-core.sh	5866	5890	delete_outbound	outbound
-lib/xray-manager-core.sh	5891	5917	add_outbound_menu	outbound
-lib/xray-manager-core.sh	5918	5940	outbound_menu	outbound
-lib/xray-manager-core.sh	5941	5958	has_private_ip_block_rule	
-lib/xray-manager-core.sh	5959	5970	routing_conflict_files	routing
-lib/xray-manager-core.sh	5971	5981	routing_ready	routing
-lib/xray-manager-core.sh	5982	5989	current_routing_json	routing
-lib/xray-manager-core.sh	5990	5995	route_tag_exists	routing
-lib/xray-manager-core.sh	5996	6008	ask_route_tag	routing
-lib/xray-manager-core.sh	6009	6014	write_routing_json	routing
-lib/xray-manager-core.sh	6015	6028	append_route_rule	routing
-lib/xray-manager-core.sh	6029	6048	add_inbound_route_rule	routing
-lib/xray-manager-core.sh	6049	6084	list_routing_rules	routing
-lib/xray-manager-core.sh	6085	6097	add_domain_route	routing
-lib/xray-manager-core.sh	6098	6110	add_ip_route	routing
-lib/xray-manager-core.sh	6111	6124	add_inbound_route	routing
-lib/xray-manager-core.sh	6125	6141	add_ip_family_route	routing
-lib/xray-manager-core.sh	6142	6172	add_china_direct_preset	routing
-lib/xray-manager-core.sh	6173	6222	add_service_route_preset	routing
-lib/xray-manager-core.sh	6223	6260	add_block_preset	routing
-lib/xray-manager-core.sh	6261	6278	set_default_outbound_route	routing
-lib/xray-manager-core.sh	6279	6290	remove_managed_route_tag	routing
-lib/xray-manager-core.sh	6291	6309	import_custom_route_rule	routing
-lib/xray-manager-core.sh	6310	6327	delete_routing_rule	routing
-lib/xray-manager-core.sh	6328	6353	move_routing_rule	routing
-lib/xray-manager-core.sh	6354	6369	set_routing_domain_strategy	routing
-lib/xray-manager-core.sh	6370	6406	add_routing_rule_menu	routing
-lib/xray-manager-core.sh	6407	6449	routing_menu	routing
-lib/xray-manager-core.sh	6450	6459	xray_version_normalize	xray-geodata
-lib/xray-manager-core.sh	6460	6482	xray_version_compare	xray-geodata
-lib/xray-manager-core.sh	6483	6492	xray_version_action	xray-geodata
-lib/xray-manager-core.sh	6493	6504	xray_current_version	xray-geodata
-lib/xray-manager-core.sh	6505	6515	xray_github_asset_name	xray-geodata
-lib/xray-manager-core.sh	6516	6523	xray_github_api	xray-geodata
-lib/xray-manager-core.sh	6524	6536	xray_github_fetch_releases	xray-geodata
-lib/xray-manager-core.sh	6537	6556	xray_github_latest_published	xray-geodata
-lib/xray-manager-core.sh	6557	6578	xray_github_latest_stable	xray-geodata
-lib/xray-manager-core.sh	6579	6599	xray_github_release_history	xray-geodata
-lib/xray-manager-core.sh	6600	6617	xray_github_lookup_tag	xray-geodata
-lib/xray-manager-core.sh	6618	6628	xray_release_label	xray-geodata
-lib/xray-manager-core.sh	6629	6646	xray_ask_manual_version	xray-geodata
-lib/xray-manager-core.sh	6647	6678	xray_release_fetch_failure_menu	xray-geodata
-lib/xray-manager-core.sh	6679	6688	xray_confirm_downgrade	xray-geodata
-lib/xray-manager-core.sh	6689	6702	xray_report_target_action	xray-geodata
-lib/xray-manager-core.sh	6703	6721	xray_backup_core	xray-geodata
-lib/xray-manager-core.sh	6722	6732	xray_restore_core	xray-geodata
-lib/xray-manager-core.sh	6733	6741	xray_service_active	xray-geodata
-lib/xray-manager-core.sh	6742	6756	xray_rollback_after_failure	xray-geodata
-lib/xray-manager-core.sh	6757	6785	xray_verify_new_core	xray-geodata
-lib/xray-manager-core.sh	6786	6836	xray_install_selected_version	xray-geodata
-lib/xray-manager-core.sh	6837	6879	xray_install_official_default	xray-geodata
-lib/xray-manager-core.sh	6880	6936	xray_openrc_install_version	xray-geodata
-lib/xray-manager-core.sh	6937	6993	xray_verify_downloaded_asset	xray-geodata
-lib/xray-manager-core.sh	6994	7012	xray_parse_dgst_sha256	xray-geodata
-lib/xray-manager-core.sh	7013	7070	xray_verify_api_digest	xray-geodata
-lib/xray-manager-core.sh	7071	7099	xray_github_release_for_tag	xray-geodata
-lib/xray-manager-core.sh	7100	7145	xray_history_menu	xray-geodata
-lib/xray-manager-core.sh	7146	7166	xray_print_update_summary	xray-geodata
-lib/xray-manager-core.sh	7167	7183	xray_confirm_install_target	xray-geodata
-lib/xray-manager-core.sh	7184	7300	update_xray	xray-geodata
-lib/xray-manager-core.sh	7301	7327	update_geodata	xray-geodata
-lib/xray-manager-core.sh	7328	7339	detect_ssh_port	firewall-bbr
-lib/xray-manager-core.sh	7340	7360	install_ufw	firewall-bbr
-lib/xray-manager-core.sh	7361	7371	ufw_allow_if_active	firewall-bbr
-lib/xray-manager-core.sh	7372	7405	ufw_safe_enable	firewall-bbr
-lib/xray-manager-core.sh	7406	7415	ufw_add_rule	firewall-bbr
-lib/xray-manager-core.sh	7416	7424	ufw_delete_rule	firewall-bbr
-lib/xray-manager-core.sh	7425	7450	ufw_menu	firewall-bbr
-lib/xray-manager-core.sh	7451	7480	enable_bbr	firewall-bbr
-lib/xray-manager-core.sh	7481	7488	bbr_status	firewall-bbr
-lib/xray-manager-core.sh	7489	7534	validate_backup_archive	config-safety
-lib/xray-manager-core.sh	7535	7694	rollback_restored_directories	config-safety
-lib/xray-manager-core.sh	7695	7732	list_backups_summary	config-safety
-lib/xray-manager-core.sh	7733	7763	cleanup_old_backups	config-safety
-lib/xray-manager-core.sh	7764	7795	set_backup_retention_limit	config-safety
-lib/xray-manager-core.sh	7796	7822	backup_menu	config-safety
-lib/xray-manager-core.sh	7823	7849	service_menu	
-lib/xray-manager-core.sh	7850	7861	log_conflict_files	
-lib/xray-manager-core.sh	7862	7869	base_log_level	
-lib/xray-manager-core.sh	7870	7875	base_access_log	
-lib/xray-manager-core.sh	7876	7884	log_file_size_label	
-lib/xray-manager-core.sh	7885	7922	set_base_loglevel	
-lib/xray-manager-core.sh	7923	7960	toggle_base_access_log	
-lib/xray-manager-core.sh	7961	8028	configure_logrotate	
-lib/xray-manager-core.sh	8029	8057	follow_logs	
-lib/xray-manager-core.sh	8058	8081	filter_logs	
-lib/xray-manager-core.sh	8082	8138	log_menu	
-lib/xray-manager-core.sh	8139	8170	certificate_menu	
-lib/xray-manager-core.sh	8171	8197	system_info	
-lib/xray-manager-core.sh	8198	8222	update_manager_script	
-lib/xray-manager-core.sh	8223	8254	inbound_management_menu	
-lib/xray-manager-core.sh	8255	8283	list_port_forwards	port-forward
-lib/xray-manager-core.sh	8284	8296	delete_port_forward	port-forward
-lib/xray-manager-core.sh	8297	8315	port_forward_menu	port-forward
-lib/xray-manager-core.sh	8316	8326	bbr_menu_action	
-lib/xray-manager-core.sh	8327	8397	main_menu	
+lib/xray-manager-core.sh	5373	5410	list_outbounds	outbound
+lib/xray-manager-core.sh	5411	5423	choose_outbound_tag	outbound
+lib/xray-manager-core.sh	5424	5431	safe_write_outbound	outbound
+lib/xray-manager-core.sh	5432	5463	add_freedom_outbound	outbound
+lib/xray-manager-core.sh	5464	5501	add_plain_proxy_outbound	outbound
+lib/xray-manager-core.sh	5502	5532	add_shadowsocks_outbound	outbound
+lib/xray-manager-core.sh	5533	5554	wireguard_reserved_json	outbound
+lib/xray-manager-core.sh	5555	5574	wireguard_validate_strategy	outbound
+lib/xray-manager-core.sh	5575	5627	build_wireguard_outbound_json	outbound
+lib/xray-manager-core.sh	5628	5638	wireguard_userspace_choice	outbound
+lib/xray-manager-core.sh	5639	5674	add_wireguard_outbound	outbound
+lib/xray-manager-core.sh	5675	5681	wireguard_trim	outbound
+lib/xray-manager-core.sh	5682	5758	parse_wireguard_config	outbound
+lib/xray-manager-core.sh	5759	5798	import_wireguard_outbound	outbound
+lib/xray-manager-core.sh	5799	5820	import_custom_outbound	outbound
+lib/xray-manager-core.sh	5821	5839	urldecode	outbound
+lib/xray-manager-core.sh	5840	5857	base64_decode_flexible	outbound
+lib/xray-manager-core.sh	5858	5880	split_uri_host_port	outbound
+lib/xray-manager-core.sh	5881	5889	outbound_get_dialer_proxy	outbound
+lib/xray-manager-core.sh	5890	5906	outbound_dialer_would_cycle	outbound
+lib/xray-manager-core.sh	5907	5927	validate_outbound_dialer_proxy	outbound
+lib/xray-manager-core.sh	5928	5953	apply_outbound_dialer_proxy_json	outbound
+lib/xray-manager-core.sh	5954	5966	ask_outbound_dialer_proxy	outbound
+lib/xray-manager-core.sh	5967	6008	configure_outbound_dialer_proxy	outbound
+lib/xray-manager-core.sh	6009	6019	normalize_outbound_transport	outbound
+lib/xray-manager-core.sh	6020	6148	build_outbound_stream_json	outbound
+lib/xray-manager-core.sh	6149	6244	choose_outbound_stream_interactive	outbound
+lib/xray-manager-core.sh	6245	6284	build_vless_outbound_json	outbound
+lib/xray-manager-core.sh	6285	6306	add_vless_outbound	outbound
+lib/xray-manager-core.sh	6307	6342	build_vmess_outbound_json	outbound
+lib/xray-manager-core.sh	6343	6360	add_vmess_outbound	outbound
+lib/xray-manager-core.sh	6361	6393	build_trojan_outbound_json	outbound
+lib/xray-manager-core.sh	6394	6410	add_trojan_outbound	outbound
+lib/xray-manager-core.sh	6411	6481	build_hysteria2_outbound_json	outbound
+lib/xray-manager-core.sh	6482	6504	add_hysteria2_outbound	outbound
+lib/xray-manager-core.sh	6505	6814	parse_share_link_to_outbound_json	outbound
+lib/xray-manager-core.sh	6815	6839	import_share_link_outbound	outbound
+lib/xray-manager-core.sh	6840	6865	show_outbound_details	outbound
+lib/xray-manager-core.sh	6866	6885	outbound_is_referenced	outbound
+lib/xray-manager-core.sh	6886	6910	delete_outbound	outbound
+lib/xray-manager-core.sh	6911	6947	add_outbound_menu	outbound
+lib/xray-manager-core.sh	6948	6972	outbound_menu	outbound
+lib/xray-manager-core.sh	6973	6990	has_private_ip_block_rule	
+lib/xray-manager-core.sh	6991	7002	routing_conflict_files	routing
+lib/xray-manager-core.sh	7003	7013	routing_ready	routing
+lib/xray-manager-core.sh	7014	7021	current_routing_json	routing
+lib/xray-manager-core.sh	7022	7027	route_tag_exists	routing
+lib/xray-manager-core.sh	7028	7040	ask_route_tag	routing
+lib/xray-manager-core.sh	7041	7046	write_routing_json	routing
+lib/xray-manager-core.sh	7047	7060	append_route_rule	routing
+lib/xray-manager-core.sh	7061	7080	add_inbound_route_rule	routing
+lib/xray-manager-core.sh	7081	7116	list_routing_rules	routing
+lib/xray-manager-core.sh	7117	7129	add_domain_route	routing
+lib/xray-manager-core.sh	7130	7142	add_ip_route	routing
+lib/xray-manager-core.sh	7143	7156	add_inbound_route	routing
+lib/xray-manager-core.sh	7157	7173	add_ip_family_route	routing
+lib/xray-manager-core.sh	7174	7204	add_china_direct_preset	routing
+lib/xray-manager-core.sh	7205	7254	add_service_route_preset	routing
+lib/xray-manager-core.sh	7255	7292	add_block_preset	routing
+lib/xray-manager-core.sh	7293	7310	set_default_outbound_route	routing
+lib/xray-manager-core.sh	7311	7322	remove_managed_route_tag	routing
+lib/xray-manager-core.sh	7323	7341	import_custom_route_rule	routing
+lib/xray-manager-core.sh	7342	7359	delete_routing_rule	routing
+lib/xray-manager-core.sh	7360	7385	move_routing_rule	routing
+lib/xray-manager-core.sh	7386	7401	set_routing_domain_strategy	routing
+lib/xray-manager-core.sh	7402	7438	add_routing_rule_menu	routing
+lib/xray-manager-core.sh	7439	7481	routing_menu	routing
+lib/xray-manager-core.sh	7482	7491	xray_version_normalize	xray-geodata
+lib/xray-manager-core.sh	7492	7514	xray_version_compare	xray-geodata
+lib/xray-manager-core.sh	7515	7524	xray_version_action	xray-geodata
+lib/xray-manager-core.sh	7525	7536	xray_current_version	xray-geodata
+lib/xray-manager-core.sh	7537	7547	xray_github_asset_name	xray-geodata
+lib/xray-manager-core.sh	7548	7555	xray_github_api	xray-geodata
+lib/xray-manager-core.sh	7556	7568	xray_github_fetch_releases	xray-geodata
+lib/xray-manager-core.sh	7569	7588	xray_github_latest_published	xray-geodata
+lib/xray-manager-core.sh	7589	7610	xray_github_latest_stable	xray-geodata
+lib/xray-manager-core.sh	7611	7631	xray_github_release_history	xray-geodata
+lib/xray-manager-core.sh	7632	7649	xray_github_lookup_tag	xray-geodata
+lib/xray-manager-core.sh	7650	7660	xray_release_label	xray-geodata
+lib/xray-manager-core.sh	7661	7678	xray_ask_manual_version	xray-geodata
+lib/xray-manager-core.sh	7679	7710	xray_release_fetch_failure_menu	xray-geodata
+lib/xray-manager-core.sh	7711	7720	xray_confirm_downgrade	xray-geodata
+lib/xray-manager-core.sh	7721	7734	xray_report_target_action	xray-geodata
+lib/xray-manager-core.sh	7735	7753	xray_backup_core	xray-geodata
+lib/xray-manager-core.sh	7754	7764	xray_restore_core	xray-geodata
+lib/xray-manager-core.sh	7765	7773	xray_service_active	xray-geodata
+lib/xray-manager-core.sh	7774	7788	xray_rollback_after_failure	xray-geodata
+lib/xray-manager-core.sh	7789	7817	xray_verify_new_core	xray-geodata
+lib/xray-manager-core.sh	7818	7868	xray_install_selected_version	xray-geodata
+lib/xray-manager-core.sh	7869	7911	xray_install_official_default	xray-geodata
+lib/xray-manager-core.sh	7912	7968	xray_openrc_install_version	xray-geodata
+lib/xray-manager-core.sh	7969	8025	xray_verify_downloaded_asset	xray-geodata
+lib/xray-manager-core.sh	8026	8044	xray_parse_dgst_sha256	xray-geodata
+lib/xray-manager-core.sh	8045	8102	xray_verify_api_digest	xray-geodata
+lib/xray-manager-core.sh	8103	8131	xray_github_release_for_tag	xray-geodata
+lib/xray-manager-core.sh	8132	8177	xray_history_menu	xray-geodata
+lib/xray-manager-core.sh	8178	8198	xray_print_update_summary	xray-geodata
+lib/xray-manager-core.sh	8199	8215	xray_confirm_install_target	xray-geodata
+lib/xray-manager-core.sh	8216	8332	update_xray	xray-geodata
+lib/xray-manager-core.sh	8333	8359	update_geodata	xray-geodata
+lib/xray-manager-core.sh	8360	8371	detect_ssh_port	firewall-bbr
+lib/xray-manager-core.sh	8372	8392	install_ufw	firewall-bbr
+lib/xray-manager-core.sh	8393	8403	ufw_allow_if_active	firewall-bbr
+lib/xray-manager-core.sh	8404	8437	ufw_safe_enable	firewall-bbr
+lib/xray-manager-core.sh	8438	8447	ufw_add_rule	firewall-bbr
+lib/xray-manager-core.sh	8448	8456	ufw_delete_rule	firewall-bbr
+lib/xray-manager-core.sh	8457	8482	ufw_menu	firewall-bbr
+lib/xray-manager-core.sh	8483	8512	enable_bbr	firewall-bbr
+lib/xray-manager-core.sh	8513	8520	bbr_status	firewall-bbr
+lib/xray-manager-core.sh	8521	8566	validate_backup_archive	config-safety
+lib/xray-manager-core.sh	8567	8726	rollback_restored_directories	config-safety
+lib/xray-manager-core.sh	8727	8764	list_backups_summary	config-safety
+lib/xray-manager-core.sh	8765	8795	cleanup_old_backups	config-safety
+lib/xray-manager-core.sh	8796	8827	set_backup_retention_limit	config-safety
+lib/xray-manager-core.sh	8828	8854	backup_menu	config-safety
+lib/xray-manager-core.sh	8855	8881	service_menu	
+lib/xray-manager-core.sh	8882	8893	log_conflict_files	
+lib/xray-manager-core.sh	8894	8901	base_log_level	
+lib/xray-manager-core.sh	8902	8907	base_access_log	
+lib/xray-manager-core.sh	8908	8916	log_file_size_label	
+lib/xray-manager-core.sh	8917	8954	set_base_loglevel	
+lib/xray-manager-core.sh	8955	8992	toggle_base_access_log	
+lib/xray-manager-core.sh	8993	9060	configure_logrotate	
+lib/xray-manager-core.sh	9061	9089	follow_logs	
+lib/xray-manager-core.sh	9090	9113	filter_logs	
+lib/xray-manager-core.sh	9114	9170	log_menu	
+lib/xray-manager-core.sh	9171	9202	certificate_menu	
+lib/xray-manager-core.sh	9203	9229	system_info	
+lib/xray-manager-core.sh	9230	9254	update_manager_script	
+lib/xray-manager-core.sh	9255	9271	uninstall_manager_script	
+lib/xray-manager-core.sh	9272	9303	inbound_management_menu	
+lib/xray-manager-core.sh	9304	9332	list_port_forwards	port-forward
+lib/xray-manager-core.sh	9333	9345	delete_port_forward	port-forward
+lib/xray-manager-core.sh	9346	9364	port_forward_menu	port-forward
+lib/xray-manager-core.sh	9365	9375	bbr_menu_action	
+lib/xray-manager-core.sh	9376	9448	main_menu	
 scripts/verify-xray-asset.sh	6	50	usage	
 scripts/verify-xray-asset.sh	51	60	sha256_file	
 scripts/verify-xray-asset.sh	61	69	normalize_sha256	
