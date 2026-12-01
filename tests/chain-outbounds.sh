@@ -192,7 +192,7 @@ if import_share_link_outbound <<<"$(printf '%s\nn\n' "$insecure_uri")" >/dev/nul
 fi
 [[ ! -f "$CONF_DIR/20_outbound_insecure-hy2_tail.json" ]]
 
-import_share_link_outbound <<<"$(printf '%s\ny\nhop1\n\n' "$vless_uri")" >/dev/null
+import_share_link_outbound <<<"$(printf '%s\nhop1\n\n' "$vless_uri")" >/dev/null
 import_share_link_outbound <<<"$(printf '%s\ny\nhop2\nhop1\n' "$insecure_uri")" >/dev/null
 import_share_link_outbound <<<"$(printf '%s\nhop3\nhop2\n' "socks5://u:p@127.0.0.1:1080#hop3")" >/dev/null
 
