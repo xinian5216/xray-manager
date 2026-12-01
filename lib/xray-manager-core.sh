@@ -10246,7 +10246,7 @@ subscription_resolve_host() {
 
 subscription_collect_entries_json() {
   local host_override="${1:-}" filter_tag="${2:-}" filter_user="${3:-}"
-  local entries='[]' found_file=0 file tag protocol port user_count idx_list i
+  local entries_json='[]' found_file=0 file tag protocol port user_count idx_list i
   local label flow id password auth method master user_method transport security sni alpn
   local path host service_name mode reality_sni reality_sid reality_pbk host_resolved link remark
 
@@ -10357,7 +10357,7 @@ subscription_collect_entries_json() {
 
       build_share_link "$file" "$i" "$host_resolved" "$remark" || return 1
       link="$SHARE_LINK"
-      entries="$(jq -c \
+      entries_json="$(jq -c \
         --arg tag "$tag" \
         --arg remark "$remark" \
         --arg protocol "$protocol" \
@@ -10406,7 +10406,7 @@ subscription_collect_entries_json() {
           realityPublicKey: $rpbk,
           link: $link
         }]
-      ' <<<"$entries")"
+      ' <<<"$entries_json")"
     done
   done
   shopt -u nullglob
@@ -10415,21 +10415,21 @@ subscription_collect_entries_json() {
     err "未找到受管入站：$filter_tag"
     return 1
   fi
-  if [[ "$(jq -r 'length' <<<"$entries")" -eq 0 ]]; then
+  if [[ "$(jq -r 'length' <<<"$entries_json")" -eq 0 ]]; then
     err "没有符合条件的可导出节点。"
     return 1
   fi
-  printf '%s' "$entries"
+  printf '%s' "$entries_json"
 }
 
 render_subscription_base64() {
-  local entries="$1"
-  jq -r '.[].link' <<<"$entries" | base64 | tr -d '\n'
+  local entries_json="$1"
+  jq -r '.[].link' <<<"$entries_json" | base64 | tr -d '\n'
   printf '\n'
 }
 
 render_subscription_singbox() {
-  local entries="$1" node outbounds='[]' tags='[]'
+  local entries_json="$1" node outbounds='[]' tags='[]'
   local proto transport security remark
   while IFS= read -r node; do
     [[ -n "$node" ]] || continue
@@ -10568,7 +10568,7 @@ render_subscription_singbox() {
 
     outbounds="$(jq -c --argjson n "$sb_node" '. + [$n]' <<<"$outbounds")"
     tags="$(jq -c --arg t "$remark" '. + [$t]' <<<"$tags")"
-  done < <(jq -c '.[]' <<<"$entries")
+  done < <(jq -c '.[]' <<<"$entries_json")
 
   if [[ "$(jq -r 'length' <<<"$tags")" -eq 0 ]]; then
     err "没有可写入 sing-box 订阅的兼容节点。"
@@ -10604,7 +10604,7 @@ yaml_quote() {
 }
 
 render_subscription_mihomo() {
-  local entries="$1" node proto transport security remark server port
+  local entries_json="$1" node proto transport security remark server port
   local id flow password auth method sni path host service_name rsni rsid rpbk
   local proxies_yaml="" proxy_names=()
 
@@ -10730,7 +10730,7 @@ render_subscription_mihomo() {
         continue
         ;;
     esac
-  done < <(jq -c '.[]' <<<"$entries")
+  done < <(jq -c '.[]' <<<"$entries_json")
 
   if (( ${#proxy_names[@]} == 0 )); then
     err "没有可写入 Mihomo 订阅的兼容节点。"
@@ -10772,7 +10772,7 @@ YAML
 
 export_subscription() {
   local format="${1:-base64}" host="${2:-}" filter_tag="${3:-}" filter_user="${4:-}" output_file="${5:-}"
-  local entries rendered tmp out_dir
+  local entries_json rendered tmp out_dir
 
   case "$format" in
     base64|sing-box|mihomo) ;;
@@ -10782,11 +10782,11 @@ export_subscription() {
       ;;
   esac
 
-  entries="$(subscription_collect_entries_json "$host" "$filter_tag" "$filter_user")" || return 1
+  entries_json="$(subscription_collect_entries_json "$host" "$filter_tag" "$filter_user")" || return 1
   case "$format" in
-    base64) rendered="$(render_subscription_base64 "$entries")" || return 1 ;;
-    sing-box) rendered="$(render_subscription_singbox "$entries")" || return 1 ;;
-    mihomo) rendered="$(render_subscription_mihomo "$entries")" || return 1 ;;
+    base64) rendered="$(render_subscription_base64 "$entries_json")" || return 1 ;;
+    sing-box) rendered="$(render_subscription_singbox "$entries_json")" || return 1 ;;
+    mihomo) rendered="$(render_subscription_mihomo "$entries_json")" || return 1 ;;
   esac
 
   if [[ -n "$output_file" ]]; then
@@ -11561,12 +11561,12 @@ cli_link() {
     return 0
   fi
 
-  local entries
-  entries="$(subscription_collect_entries_json "$host" "$tag" "$user_arg")" || return 1
+  local entries_json
+  entries_json="$(subscription_collect_entries_json "$host" "$tag" "$user_arg")" || return 1
   if (( json_mode )); then
-    jq '[.[] | {tag, protocol, label, remark, link}]' <<<"$entries"
+    jq '[.[] | {tag, protocol, label, remark, link}]' <<<"$entries_json"
   else
-    jq -r '.[].link' <<<"$entries"
+    jq -r '.[].link' <<<"$entries_json"
   fi
 }
 
